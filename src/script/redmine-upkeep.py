@@ -27,6 +27,7 @@ import traceback
 
 from datetime import datetime, timedelta, timezone
 from getpass import getuser
+from graphlib import TopologicalSorter
 from os.path import expanduser
 
 import git # https://github.com/gitpython-developers/gitpython
@@ -77,6 +78,18 @@ REDMINE_STATUS_ID_DUPLICATE = 10
 REDMINE_STATUS_ID_PENDING_BACKPORT = 14
 REDMINE_STATUS_ID_WONTFIX_EOL = 19
 REDMINE_STATUS_ID_BACKPORTING = 40
+
+REDMINE_STATUS_IDS_CLOSED = {
+    REDMINE_STATUS_ID_RESOLVED,
+    REDMINE_STATUS_ID_CLOSED,
+    REDMINE_STATUS_ID_REJECTED,
+    REDMINE_STATUS_ID_WONTFIX,
+    REDMINE_STATUS_ID_CANTREPRODUCE,
+    REDMINE_STATUS_ID_DUPLICATE,
+    REDMINE_STATUS_ID_PENDING_BACKPORT,
+    REDMINE_STATUS_ID_WONTFIX_EOL,
+    REDMINE_STATUS_ID_BACKPORTING,
+}
 
 REDMINE_TRACKER_ID_BACKPORT = 9
 
@@ -148,6 +161,65 @@ def post_github_comment(session, pr_id, body):
         log.error(f"Network or request error posting comment to GitHub PR #{pr_id}: {e}")
         return False
 
+def github_raise_for_status(response):
+    """
+    Raise HTTPError for a failed GitHub API response. Record a rate limit
+    failure in RedmineUpkeep.GITHUB_RATE_LIMITED.
+    """
+    if response.status_code in (403, 429) and "rate limit" in response.text.lower():
+        log.error("GitHub API rate limit exceeded.")
+        RedmineUpkeep.GITHUB_RATE_LIMITED = True
+    response.raise_for_status()
+
+def github_get_all(session, endpoint, max_pages=10):
+    """Get all pages of a GitHub API list endpoint."""
+    items = []
+    url = endpoint
+    params = {'per_page': 100}
+    for _ in range(max_pages):
+        response = session.get(url, headers=GITHUB_HEADERS, params=params)
+        github_raise_for_status(response)
+        items.extend(response.json())
+        url = response.links.get('next', {}).get('url')
+        if not url:
+            break
+        params = None # The "next" URL contains the query parameters.
+    else:
+        log.warning(f"Stopped after {max_pages} pages of {endpoint}.")
+    return items
+
+# A ticket URL, with or without the scheme. The look-behind rejects other
+# host names that end in "tracker.ceph.com".
+TRACKER_URL_RE = re.compile(r"(?<![\w.-])(?:https?://)?tracker\.ceph\.com/issues/(\d+)(?!\d)", re.IGNORECASE)
+# A "Fixes:" trailer line in a commit message.
+FIXES_LINE_RE = re.compile(r"^[ \t]*Fixes:(.*)$", re.IGNORECASE | re.MULTILINE)
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+# A hidden marker in a GitHub comment. The marker records that the comment
+# reported an item, so that the script reports each item only one time.
+UPKEEP_KEY_RE = re.compile(r"<!--\s*redmine-upkeep-key:\s*(\S+?)\s*-->")
+
+def find_fixes_tickets(message):
+    """Return the IDs of the tickets in the "Fixes:" lines of a commit message."""
+    tickets = set()
+    for line in FIXES_LINE_RE.findall(message or ""):
+        tickets.update(int(t) for t in TRACKER_URL_RE.findall(line))
+    return tickets
+
+def find_ticket_references(text):
+    """Return the IDs of all ticket URLs in the text."""
+    return {int(t) for t in TRACKER_URL_RE.findall(text or "")}
+
+def strip_html_comments(text):
+    """Remove HTML comments. GitHub does not show them in a PR description."""
+    return HTML_COMMENT_RE.sub("", text or "")
+
+def find_posted_keys(comments):
+    """Return the item keys that the GitHub comments already reported."""
+    keys = set()
+    for comment in comments:
+        keys.update(UPKEEP_KEY_RE.findall(comment.get('body') or ""))
+    return keys
+
 
 class UpkeepException(Exception):
     def __init__(self, issue_update, exception=None, traceback=None):
@@ -207,6 +279,24 @@ Possible resolutions:
 * **If the issue was fixed through other means (e.g. in the kernel or Rook), please remove the PR id.**
 * **If the PR is already merged through other means (erroneous backport), mark the issue state as "Rejected".**
 * **Do nothing. This script will ignore this issue while the upkeep-failed tag is applied.**
+"""
+
+class BaseCommitMissingException(UpkeepException):
+    def __init__(self, issue_update, pr_id, base_ref, **kwargs):
+        super().__init__(issue_update, **kwargs)
+        self.pr_id = pr_id
+        self.base_ref = base_ref
+
+    def __str__(self):
+        return "Base commit could not be fetched"
+
+    def comment(self):
+        return f"""
+Issue #{self.issue_update.issue.id} references "PR #{self.pr_id}":https://github.com/ceph/ceph/pull/{self.pr_id}. The base branch `{self.base_ref}` or its commit could not be resolved locally.
+
+<pre>
+{self.traceback.strip()}
+</pre>
 """
 
 class RedmineUpdateException(UpkeepException):
@@ -468,10 +558,11 @@ class RedmineUpkeep:
         def requires_github_api():
             raise NotImplementedError("NI")
 
-    def transformation(priority):
-        """A decorator to assign a priority to a transformation method."""
+    def transformation(priority=0, depends_on=None):
+        """A decorator to assign a priority and dependencies to a transformation method."""
         def decorator(func):
             func._priority = priority
+            func._depends_on = depends_on or []
             @functools.wraps(func)
             def wrapper(*args, **kwargs):
                 return func(*args, **kwargs)
@@ -486,7 +577,9 @@ class RedmineUpkeep:
         self.issue_id = args.issue
         self.revision_range = args.revision_range
         self.pull_request_id = args.pull_request
+        self.sync_pull_request_id = args.sync_pull_request
         self.merge_commit = args.merge_commit
+        self.filter_name = args.filter
 
         self.remote_url = f"{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}"
         self.upkeep_failures = 0
@@ -505,15 +598,34 @@ class RedmineUpkeep:
             sys.exit(1)
 
         # Discover transformation methods based on prefix
-        self.transform_methods = []
+        transforms_by_name = {}
         for name in dir(self):
             if name.startswith('_transform_') and callable(getattr(self, name)):
-                self.transform_methods.append(getattr(self, name))
-        log.debug(f"Discovered transformation methods: {[m.__name__ for m in self.transform_methods]}")
+                transforms_by_name[name] = getattr(self, name)
+        log.debug(f"Discovered transformation methods: {list(transforms_by_name.keys())}")
 
-        # Sort transformations for consistent order if needed, e.g., by name
-        self.transform_methods.sort(key=lambda f: f._priority, reverse=True)
-        log.debug(f"Sorted transformation methods: {[m.__name__ for m in self.transform_methods]}")
+        # Build DAG using TopologicalSorter and resolve dependencies with priority tie-breaking
+        ts = TopologicalSorter()
+        for name, func in transforms_by_name.items():
+            deps = getattr(func, '_depends_on', [])
+            resolved_deps = [d if d.startswith('_transform_') else f'_transform_{d}' for d in deps]
+            ts.add(name, *resolved_deps)
+
+        ts.prepare()
+        ordered_names = []
+        while ts.is_active():
+            ready = ts.get_ready()
+            ready_sorted = sorted(
+                ready,
+                key=lambda n: (getattr(transforms_by_name[n], '_priority', 0), n),
+                reverse=True
+            )
+            for name in ready_sorted:
+                ordered_names.append(name)
+                ts.done(name)
+
+        self.transform_methods = [transforms_by_name[name] for name in ordered_names]
+        log.debug(f"Sorted transformation methods via DAG: {[m.__name__ for m in self.transform_methods]}")
 
         # Discover filters based on prefix
         self.filters = []
@@ -526,7 +638,9 @@ class RedmineUpkeep:
         self.filters.sort(key = lambda filter: filter.PRIORITY, reverse=True)
         log.debug(f"Discovered filters: {[f.__name__ for f in self.filters]}")
 
-        self._fetch_heads()
+        # Linking tickets to an open PR does not need the remote heads.
+        if self.sync_pull_request_id is None:
+            self._fetch_heads()
 
     def _fetch_heads(self):
         log.info(f"Fetching remote heads from {self.remote_url}.")
@@ -718,6 +832,16 @@ class RedmineUpkeep:
         issue_update.logger.debug(f"Last PR ID change: {last_pr_id_change}, Last Merge Commit set: {last_merge_commit_set}")
 
         if last_pr_id_change > last_merge_commit_set:
+            recorded_commit = issue_update.get_custom_field(REDMINE_CUSTOM_FIELD_ID_MERGE_COMMIT)
+            if recorded_commit:
+                current_merge = self._get_merge_commit(issue_update)
+                if current_merge and str(current_merge).lower() == str(recorded_commit).lower():
+                    issue_update.logger.info(
+                        f"Recorded merge commit ({recorded_commit}) matches current PR merge commit. "
+                        "Skipping stale clear."
+                    )
+                    return False
+
             issue_update.logger.info("The 'Pull Request ID' was changed after the 'Merge Commit SHA' was set. Clearing the stale merge commit.")
             # Clear the merge commit field and also the 'Fixed In' field which depends on it.
             changed = False
@@ -869,10 +993,13 @@ class RedmineUpkeep:
 
         try:
             BASE = self.G.commit(base['sha'])
-        except git.exc.GitCommandError as e:
+        except (git.exc.GitCommandError, ValueError) as e:
             issue_update.logger.debug(f"Fetching {base['ref']}")
-            self.G.git.fetch(self.remote_url, base['ref'])
-            BASE = self.G.commit('FETCH_HEAD')
+            try:
+                self.G.git.fetch(self.remote_url, base['ref'])
+                BASE = self.G.commit('FETCH_HEAD')
+            except (git.exc.GitCommandError, ValueError) as e2:
+                raise BaseCommitMissingException(issue_update, pr_id, base['ref'], exception=e2, traceback=traceback.format_exc())
 
         m = self._find_merge_commit(issue_update, HEAD, BASE)
         if m:
@@ -882,7 +1009,7 @@ class RedmineUpkeep:
         return None
 
 
-    @transformation(1000)
+    @transformation(depends_on=['clear_stale_merge_commit'])
     def _transform_merged(self, issue_update):
         """
         Transformation: Checks if a PR associated with an issue has been merged
@@ -927,7 +1054,7 @@ class RedmineUpkeep:
             issue_update.logger.warning(f"Could not get git describe for commit {commit}: {e}")
         return False
 
-    @transformation(100)
+    @transformation(depends_on=['merged'])
     def _transform_backport_resolved(self, issue_update):
         """
         Transformation: Changes backport trackers to "Resolved" if the associated PR is merged.
@@ -978,7 +1105,7 @@ class RedmineUpkeep:
         def requires_github_api():
             return False
 
-    @transformation(10)
+    @transformation(depends_on=['merged'])
     def _transform_released(self, issue_update):
         """
         Transformation: Checks if a merged issue has been released and updates
@@ -1053,7 +1180,7 @@ class RedmineUpkeep:
             return False
 
 
-    @transformation(10000)
+    @transformation(depends_on=['set_status_on_merge'])
     def _transform_create_backports(self, issue_update):
         """
         Transformation: Creates missing backport issues when the main issue is in
@@ -1142,7 +1269,7 @@ class RedmineUpkeep:
         return issue_update.change_field('status_id', REDMINE_STATUS_ID_BACKPORTING)
 
 
-    @transformation(10)
+    @transformation(depends_on=['create_backports'])
     def _transform_resolve_main_issue_from_backports(self, issue_update):
         """
         Transformation: Resolves a main issue if all its "Copied to" backport
@@ -1274,7 +1401,7 @@ class RedmineUpkeep:
         def requires_github_api():
             return False
 
-    @transformation(100)
+    @transformation(depends_on=['merged'])
     def _transform_set_status_on_merge(self, issue_update):
         """
         Transformation: Updates the status of an issue after its associated PR is merged.
@@ -1516,6 +1643,9 @@ h2. Update Payload
         elif self.pull_request_id is not None:
             log.info(f"Processing in pull-request mode for PR #{self.pull_request_id}.")
             self._execute_pull_request()
+        elif self.sync_pull_request_id is not None:
+            log.info(f"Processing in pull-request sync mode for PR #{self.sync_pull_request_id}.")
+            PullRequestLinker(self, self.sync_pull_request_id).run()
         else:
             log.info(f"Processing in filter-based mode with a limit of {self.limit} issues.")
             self._execute_filters()
@@ -1678,6 +1808,13 @@ h2. Update Payload
             if limit <= 0:
                 log.info("Issue processing limit reached. Stopping filter execution.")
                 break
+            if self.filter_name:
+                f_name_norm = f.NAME.lower().replace(" ", "").replace("_", "")
+                f_class_norm = f.__name__.lower().replace(" ", "").replace("_", "")
+                arg_norm = self.filter_name.lower().replace(" ", "").replace("_", "")
+                if arg_norm not in (f_name_norm, f_class_norm):
+                    log.debug(f"Skipping filter {f.NAME} (does not match --filter '{self.filter_name}')")
+                    continue
             for filter_set in f.get_filters():
                 if limit <= 0:
                     break
@@ -1704,11 +1841,360 @@ h2. Update Payload
                     except redminelib.exceptions.ResourceAttrError as e:
                         log.warning(f"Redmine API error with filter {issue_filter}: {e}")
 
+
+class TicketCheck:
+    """The result of the check of one ticket against a pull request."""
+
+    UPDATE = "update"   # Set the "Pull Request ID" field to the PR.
+    LINKED = "linked"   # The "Pull Request ID" field already refers to the PR.
+    IGNORE = "ignore"   # Do not update the ticket. Do not report the ticket.
+    PROBLEM = "problem" # Do not update the ticket. Report the problem on the PR.
+    WARNING = "warning" # Do not update the ticket. Warn on the PR one time.
+
+    def __init__(self, ticket_id, verdict, issue_update=None, key=None, message=None):
+        self.ticket_id = ticket_id
+        self.verdict = verdict
+        self.issue_update = issue_update
+        self.key = key
+        self.message = message
+
+    @property
+    def url(self):
+        return f"{REDMINE_ENDPOINT}/issues/{self.ticket_id}"
+
+
+def _sanitize(value, length):
+    """
+    Make an untrusted value safe for a comment marker or for Markdown code.
+    Replace "-" also, because "--" is not permitted in an HTML comment.
+    """
+    return re.sub(r"[^0-9A-Za-z_.]", "_", value)[:length]
+
+def _sanitize_name(value, length=60):
+    """
+    Make a name from the tracker, for example a project name, safe for the
+    text of a GitHub comment. Keep the characters of usual names. Markdown
+    markup, HTML, "@" mentions and line breaks need other characters.
+    """
+    return re.sub(r"[^0-9A-Za-z_. '-]", "_", str(value))[:length]
+
+def compose_link_comment(problems, warnings):
+    """Make the GitHub comment that reports new problems and warnings."""
+    body = "This is an automated message by src/script/redmine-upkeep.py.\n"
+    if problems:
+        body += textwrap.dedent("""
+            #### Problems
+
+            I did not update these tracker tickets:
+
+        """)
+        for p in problems:
+            body += f"* {p.url}: {p.message} <!-- redmine-upkeep-key: {p.key} -->\n"
+        body += "\nI report each problem one time.\n"
+    if warnings:
+        body += textwrap.dedent("""
+            #### Ticket references without a `Fixes:` line
+
+            This pull request refers to these tracker tickets, but no commit message has a `Fixes:` line for them. I did not update these tickets:
+
+        """)
+        for w in warnings:
+            body += f"* {w.url} (in {w.message}) <!-- redmine-upkeep-key: {w.key} -->\n"
+        body += textwrap.dedent("""
+            If this pull request fixes a ticket, add this line to the message of the commit that fixes it:
+
+                Fixes: https://tracker.ceph.com/issues/<ticket>
+
+            Alternatively, set the "Pull Request ID" field on the ticket by hand. I give this warning one time for each ticket.
+        """)
+    if GITHUB_ACTIONS:
+        body += f"\nUpdate Log: {GITHUB_ACTION_LOG}\n"
+    return body
+
+
+class PullRequestLinker:
+    """
+    Link tracker tickets to an open pull request.
+
+    A "Fixes: <ticket URL>" line in a commit message of the PR is a request to
+    set the "Pull Request ID" field of the ticket to the PR. The script sets
+    the field only if the ticket is open and the field is empty. A ticket URL
+    in other text of the PR causes a one-time warning on the PR. The script
+    does not update that ticket.
+
+    A backport PR (a PR that does not target main) has cherry-picked commits.
+    Their "Fixes:" lines refer to the main tickets, which refer to the main PR.
+    For a backport PR, the script thus uses only Backport tickets.
+    """
+
+    MAIN_BRANCH = "main"
+    MAX_COMMITS = 250 # The GitHub API gives at most 250 commits for a PR.
+
+    def __init__(self, upkeep, pr_id):
+        self.upkeep = upkeep
+        self.R = upkeep.R
+        self.session = upkeep.session
+        self.pr_id = int(pr_id)
+        self._project_cache = {}
+        # Tickets that were not updated because of a temporary error.
+        self.retry_tickets = []
+
+    def _github_get(self, endpoint):
+        response = self.session.get(endpoint, headers=GITHUB_HEADERS)
+        github_raise_for_status(response)
+        return response.json()
+
+    def run(self):
+        log.info(f"Fetching PR #{self.pr_id} from GitHub API.")
+        pr = self._github_get(f"{GITHUB_API_ENDPOINT}/pulls/{self.pr_id}")
+        if pr.get('state') != 'open':
+            log.info(f"PR #{self.pr_id} is {pr.get('state')}. No tickets to link.")
+            return
+
+        base_ref = pr['base']['ref']
+        is_backport = base_ref != self.MAIN_BRANCH
+        log.info(f"PR #{self.pr_id} targets {base_ref} (backport PR: {is_backport}).")
+
+        commits = github_get_all(self.session, f"{GITHUB_API_ENDPOINT}/pulls/{self.pr_id}/commits")
+        log.info(f"PR #{self.pr_id} has {len(commits)} commit(s).")
+        if len(commits) >= self.MAX_COMMITS:
+            log.warning(f"The GitHub API gives at most {self.MAX_COMMITS} commits. I do not examine more commits.")
+
+        fixes, references = self.collect_references(pr, commits)
+        log.info(f"Tickets in 'Fixes:' lines: {sorted(fixes)}")
+        log.info(f"Other ticket references: {sorted(set(references) - set(fixes))}")
+
+        problems = []
+        for ticket_id in sorted(fixes):
+            check = self.check_ticket(ticket_id, base_ref, is_backport)
+            log.info(f"Ticket #{ticket_id} ('Fixes:' in commit {', '.join(fixes[ticket_id])}): {check.verdict}: {check.message or ''}")
+            if check.verdict == TicketCheck.UPDATE:
+                check = self.update_ticket(check, fixes[ticket_id])
+            if check.verdict == TicketCheck.PROBLEM:
+                problems.append(check)
+
+        warnings = []
+        for ticket_id in sorted(set(references) - set(fixes)):
+            check = self.check_ticket(ticket_id, base_ref, is_backport)
+            # Warn only about a ticket that a "Fixes:" line would update.
+            # Other tickets are usually references for context only.
+            if check.verdict == TicketCheck.UPDATE:
+                log.info(f"Ticket #{ticket_id} has no 'Fixes:' line. I will warn about it.")
+                places = ", ".join(references[ticket_id])
+                warnings.append(TicketCheck(ticket_id, TicketCheck.WARNING, key=f"ref:{ticket_id}", message=places))
+            else:
+                log.info(f"Ticket #{ticket_id} has no 'Fixes:' line: {check.verdict}: {check.message or ''}. No warning.")
+
+        self.report(problems, warnings)
+        if self.retry_tickets:
+            # Fail the job, so that the failure is visible. A rerun or the
+            # next push tries these tickets again.
+            raise RuntimeError(f"Temporary error when updating tickets {self.retry_tickets}. Run the job again.")
+
+    @staticmethod
+    def collect_references(pr, commits):
+        """
+        Return two dictionaries:
+        - fixes: ticket ID -> short SHAs of the commits with a "Fixes:" line.
+        - references: ticket ID -> descriptions of the places that refer to the ticket.
+        """
+        fixes = {}
+        references = {}
+        for commit in commits:
+            sha = commit['sha'][:10]
+            message = commit['commit']['message']
+            for ticket_id in sorted(find_fixes_tickets(message)):
+                fixes.setdefault(ticket_id, []).append(sha)
+            for ticket_id in sorted(find_ticket_references(message)):
+                references.setdefault(ticket_id, []).append(f"commit {sha}")
+        title = pr.get('title') or ""
+        body = strip_html_comments(pr.get('body'))
+        for ticket_id in sorted(find_ticket_references(f"{title}\n{body}")):
+            references.setdefault(ticket_id, []).append("the pull request description")
+        return fixes, references
+
+    def _is_ceph_project(self, project_id):
+        """Return True if the project is the Ceph project or one of its subprojects."""
+        visited = []
+        pid = project_id
+        result = False
+        while pid is not None and pid not in visited:
+            if pid in self._project_cache:
+                result = self._project_cache[pid]
+                break
+            if pid == self.upkeep.project_id:
+                result = True
+                break
+            visited.append(pid)
+            try:
+                project = self.R.project.get(pid)
+                pid = project.parent.id
+            except (redminelib.exceptions.ResourceNotFoundError,
+                    redminelib.exceptions.ForbiddenError,
+                    redminelib.exceptions.ResourceAttrError):
+                pid = None
+        for v in visited:
+            self._project_cache[v] = result
+        return result
+
+    @staticmethod
+    def _is_closed(status):
+        is_closed = getattr(status, 'is_closed', None)
+        if is_closed is None:
+            return status.id in REDMINE_STATUS_IDS_CLOSED
+        return bool(is_closed)
+
+    def _pr_state(self, pr_id):
+        """Return a description of the state of a GitHub PR, or None if unknown."""
+        try:
+            pr = self._github_get(f"{GITHUB_API_ENDPOINT}/pulls/{pr_id}")
+        except requests.exceptions.RequestException as e:
+            log.warning(f"Could not fetch PR #{pr_id}: {e}")
+            return None
+        if pr.get('merged'):
+            return "merged"
+        if pr.get('state') == 'closed':
+            return "closed without merge"
+        return pr.get('state')
+
+    def check_ticket(self, ticket_id, base_ref, is_backport):
+        """Examine a ticket and decide whether to set its "Pull Request ID" field."""
+        def problem(key, message):
+            return TicketCheck(ticket_id, TicketCheck.PROBLEM, key=f"{key}:{ticket_id}", message=message)
+        def ignore(message):
+            return TicketCheck(ticket_id, TicketCheck.IGNORE, message=message)
+
+        try:
+            issue = self.R.issue.get(ticket_id)
+        except redminelib.exceptions.ResourceNotFoundError:
+            return problem("missing", "The ticket does not exist.")
+        except redminelib.exceptions.ForbiddenError:
+            return problem("forbidden", "The ticket is private, or I do not have permission to see it.")
+        self.upkeep.issues_inspected += 1
+        issue_update = IssueUpdate(issue, self.session, self.upkeep.G)
+
+        if not self._is_ceph_project(issue.project.id):
+            return problem("project", f'The ticket is in the "{_sanitize_name(issue.project.name)}" project. I update only tickets in the Ceph project and its subprojects.')
+
+        if is_backport:
+            if issue.tracker.id != REDMINE_TRACKER_ID_BACKPORT:
+                return ignore(f"Not a Backport ticket, and the PR targets {base_ref}.")
+            release = issue_update.get_raw_custom_field(REDMINE_CUSTOM_FIELD_ID_RELEASE)
+            if release and release != base_ref:
+                return problem(f"release-{_sanitize(base_ref, 40)}-{_sanitize(release, 40)}", f'The ticket is a backport to `{_sanitize(release, 40)}`, but this pull request targets `{_sanitize(base_ref, 40)}`.')
+        elif issue.tracker.id == REDMINE_TRACKER_ID_BACKPORT:
+            return problem("backport-tracker", f'The ticket is a Backport ticket, but this pull request targets `{_sanitize(base_ref, 40)}`. Refer to the main ticket in the `Fixes:` line.')
+
+        if issue.custom_fields.get(REDMINE_CUSTOM_FIELD_ID_PULL_REQUEST_ID) is None:
+            return problem("no-field", f'The "{_sanitize_name(issue.tracker.name)}" tracker has no "Pull Request ID" field.')
+
+        current = str(issue_update.get_raw_custom_field(REDMINE_CUSTOM_FIELD_ID_PULL_REQUEST_ID) or "").strip()
+        if current == str(self.pr_id):
+            return TicketCheck(ticket_id, TicketCheck.LINKED, issue_update=issue_update)
+        if current:
+            if current.isdigit():
+                other = f"#{current}"
+                state = self._pr_state(current)
+                if state:
+                    other += f" ({state})"
+            else:
+                other = f"`{_sanitize(current, 60)}`"
+            return problem(f"conflict-{_sanitize(current, 40)}",
+                f'The "Pull Request ID" field refers to {other}. I do not change a field that refers to a different pull request. '
+                'If this pull request replaces the other one, change the field on the ticket by hand. '
+                'If this pull request is a different fix, create a new ticket for it.')
+
+        status = issue.status
+        if self._is_closed(status):
+            return problem(f"closed-{status.id}",
+                f'The ticket has the status "{_sanitize_name(status.name)}". I update only open tickets. '
+                'If this pull request fixes the ticket, reopen the ticket or set the "Pull Request ID" field by hand.')
+
+        merge_commit = issue_update.get_raw_custom_field(REDMINE_CUSTOM_FIELD_ID_MERGE_COMMIT)
+        if merge_commit:
+            return problem("merge-commit",
+                f'The ticket already has a "Merge Commit SHA" (`{_sanitize(str(merge_commit), 40)}`), but no "Pull Request ID". '
+                'Examine the ticket and correct its fields by hand.')
+
+        return TicketCheck(ticket_id, TicketCheck.UPDATE, issue_update=issue_update)
+
+    def update_ticket(self, check, commits):
+        """Set the "Pull Request ID" field. Return the TicketCheck that is the result."""
+        issue_update = check.issue_update
+        ticket_id = check.ticket_id
+        pr_url = f"{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/pull/{self.pr_id}"
+        issue_update.add_or_update_custom_field(REDMINE_CUSTOM_FIELD_ID_PULL_REQUEST_ID, str(self.pr_id))
+        if len(commits) == 1:
+            source = f'The @Fixes:@ line in commit {commits[0]} of the pull request refers'
+        else:
+            source = f'The @Fixes:@ lines in commits {", ".join(commits)} of the pull request refer'
+        note = (f'Set "Pull Request ID" to "PR #{self.pr_id}":{pr_url}. '
+                f'{source} to this ticket.')
+        if GITHUB_ACTIONS:
+            note += f"\n\nUpdate Log: {GITHUB_ACTION_LOG}"
+        issue_update.change_field('notes', note)
+        payload = issue_update.get_update_payload(keep_failure_flag=True)
+        issue_update.logger.debug("PUT payload:\n%s", json.dumps(payload, indent=4))
+        headers = {
+            'Content-Type': 'application/json',
+            'X-Redmine-API-Key': REDMINE_API_KEY,
+        }
+        endpoint = f"{REDMINE_ENDPOINT}/issues/{ticket_id}.json"
+        try:
+            response = requests.put(endpoint, headers=headers, data=json.dumps(payload))
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            status_code = e.response.status_code
+            issue_update.logger.error(f"Could not update the ticket: {e} - Response: {e.response.text}")
+            if 400 <= status_code < 500:
+                # The tracker refused the update. A retry gives the same result.
+                return TicketCheck(ticket_id, TicketCheck.PROBLEM, key=f"update-failed:{ticket_id}",
+                    message=f"The tracker refused the update (HTTP {status_code}). Set the \"Pull Request ID\" field by hand.")
+            return self._retry_later(ticket_id, f"HTTP {status_code}")
+        except requests.exceptions.RequestException as e:
+            issue_update.logger.error(f"Could not update the ticket: {e}")
+            return self._retry_later(ticket_id, str(e))
+        issue_update.logger.info(f"Set 'Pull Request ID' to {self.pr_id}.")
+        self.upkeep.issues_modified += 1
+        self.upkeep.modifications_made.setdefault('sync_pull_request', set()).add(ticket_id)
+        return TicketCheck(ticket_id, TicketCheck.LINKED, issue_update=issue_update)
+
+    def _retry_later(self, ticket_id, reason):
+        """
+        Record a temporary error, for example a server error. Do not report it
+        on the PR: the marker in the comment would prevent a later retry.
+        """
+        self.retry_tickets.append(ticket_id)
+        return TicketCheck(ticket_id, TicketCheck.IGNORE, message=f"Temporary error ({reason}). A later run tries again.")
+
+    def report(self, problems, warnings):
+        """Post new problems and warnings to the PR. Do not post an item again."""
+        for p in problems:
+            log.warning(f"Ticket #{p.ticket_id}: {p.message}")
+            if IS_GITHUB_ACTION:
+                print(f"::warning::Ticket #{p.ticket_id}: {p.message}", file=sys.stderr, flush=True)
+        if not problems and not warnings:
+            log.info("No problems or warnings to report.")
+            return
+
+        comments = github_get_all(self.session, f"{GITHUB_API_ENDPOINT}/issues/{self.pr_id}/comments", max_pages=30)
+        posted = find_posted_keys(comments)
+        new_problems = [p for p in problems if p.key not in posted]
+        new_warnings = [w for w in warnings if w.key not in posted]
+        if not new_problems and not new_warnings:
+            log.info("An earlier comment reported all problems and warnings. No new comment.")
+            return
+
+        body = compose_link_comment(new_problems, new_warnings)
+        log.debug(f"Leaving comment:\n{body}")
+        post_github_comment(self.session, self.pr_id, body)
+
 def main():
     parser = argparse.ArgumentParser(description="Ceph redmine upkeep tool")
     parser.add_argument('--debug', dest='debug', action='store_true', help='turn debugging on')
     parser.add_argument('--github-action', default=GITHUB_ACTIONS, dest='gha', action='store_true', help='github action output')
     parser.add_argument('--limit', dest='limit', action='store', type=int, default=200, help='limit processed issues')
+    parser.add_argument('--filter', dest='filter', action='store', help='filter by specific filter name (e.g. "Pending Backport")')
     parser.add_argument('--git-dir', dest='git', action='store', default=".", help='git directory')
 
     # Mutually exclusive group for different modes of operation
@@ -1718,6 +2204,8 @@ def main():
                        help='Git revision range to find merge commits and process related issues.')
     group.add_argument('--pull-request', dest='pull_request', type=int, action='store',
                        help='Pull Request ID to lookup (requires --merge-commit).')
+    group.add_argument('--sync-pull-request', dest='sync_pull_request', type=int, action='store',
+                       help='Open Pull Request ID: set "Pull Request ID" on the tickets in its "Fixes:" commit lines.')
 
     parser.add_argument('--merge-commit', dest='merge_commit', action='store',
                        help='Merge commit SHA for the PR (requires --pull-request).')

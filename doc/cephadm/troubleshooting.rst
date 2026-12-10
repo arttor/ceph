@@ -235,7 +235,7 @@ troubleshoot the SSH connection between ``cephadm`` and the Monitor:
       :prompts: [root@mon1 ~]#
       :modifiers: auto
 
-      [root@mon1 ~]# cephadm shell -- ceph cephadm generate-ssh-key
+      [root@mon1 ~]# cephadm shell -- ceph cephadm generate-key
 
    or:
 
@@ -244,7 +244,7 @@ troubleshoot the SSH connection between ``cephadm`` and the Monitor:
       :prompts: [root@mon1 ~]#
       :modifiers: auto
 
-      [root@mon1 ~]# cat ~/cephadm_private_key | cephadm shell -- ceph cephadm set-ssh-key -i -
+      [root@mon1 ~]# cat ~/cephadm_private_key | cephadm shell -- ceph cephadm set-priv-key -i -
 
 #. Ensure that the SSH config is correct:
 
@@ -263,6 +263,44 @@ troubleshoot the SSH connection between ``cephadm`` and the Monitor:
       :modifiers: auto
 
       [root@mon1 ~]# ssh -F config -i ~/cephadm_private_key root@mon1
+
+#. If the SSH connection fails and you need deeper diagnostics, increase the
+   verbosity of the SSH log that cephadm captures for each failed connection.
+   Set ``asyncssh_log_level`` to ``DEBUG``:
+
+   .. prompt:: bash #
+
+      ceph config set mgr mgr/cephadm/asyncssh_log_level DEBUG
+
+   For packet-level traces (key exchange, handshake), also set:
+
+   .. prompt:: bash #
+
+      ceph config set mgr mgr/cephadm/asyncssh_debug_level 2
+
+   The captured SSH log is written at ``debug`` level and only on a failed
+   connection, so enable cephadm debug logging to view it. 
+
+   .. prompt:: bash #
+
+      # mgr log only - not sent to the monitors (preferred):
+      ceph config set mgr mgr/cephadm/log_level debug
+      # or the cluster log channel - sent to the monitors; revert promptly:
+      ceph config set mgr mgr/cephadm/log_to_cluster_level debug
+
+   The failing operation will now capture ``SSH log for`` lines, in
+   ``cephadm logs --name mgr.<active-mgr>`` or ``ceph log last 500 debug
+   cephadm`` respectively.
+
+   Reset to defaults once the issue is diagnosed:
+
+   .. prompt:: bash #
+
+      ceph config rm mgr mgr/cephadm/asyncssh_log_level
+      ceph config rm mgr mgr/cephadm/asyncssh_debug_level
+
+   See :ref:`cephadm-asyncssh-log-verbosity` for full details on these
+   options.
 
 
 Verifying that the Public Key is Listed in the ``authorized_keys`` file
@@ -365,6 +403,146 @@ The cephadm shell sets up the environment in a way that is suitable for
 extended daemon maintenance and for the interactive running of daemons.
 
 
+.. _cephadm-encrypted-osd-store-tools:
+
+Running Store Tools on Encrypted OSDs
+-------------------------------------
+
+``ceph-objectstore-tool`` and ``ceph-bluestore-tool`` operate on the
+BlueStore block device. They do not unlock LUKS and they do not open a
+dm-crypt mapping. That step belongs to the Linux block layer and is
+handled at OSD activation by ``ceph-volume``.
+
+Running these tools by hand against OSD devices is already a manual,
+expert procedure. On an OSD deployed with ``encrypted: true``, there is
+one additional manual step: reopen the mapping without starting
+``ceph-osd``.
+
+On an encrypted LVM OSD, BlueStore sits beneath LUKS.
+``ceph-volume lvm activate`` opens the mapping and points the OSD
+``block`` symlink at ``/dev/mapper/<lv_uuid>``. On cephadm, stopping the
+OSD runs ``ceph-volume lvm deactivate`` as a post-stop action, which
+closes that mapping. Leaving the mapping closed is intentional: the
+store is not left decrypted in the kernel while the OSD is down.
+
+As a result, this sequence works on a non-encrypted OSD and fails on an
+encrypted one:
+
+.. prompt:: bash #
+
+  cephadm unit --name osd.5 stop
+  cephadm shell --name osd.5 -- ceph-objectstore-tool --data-path /var/lib/ceph/osd/ceph-5 --op list
+
+Typical failure::
+
+  Mount failed with '(1) Operation not permitted'
+
+``(11) Resource temporarily unavailable`` or ``OSD has the store
+locked`` means ``ceph-osd`` is still running. Stop the daemon before
+using the tool. That is independent of encryption.
+
+.. note::
+   Think of the OSD as a house and LUKS as the lock. While
+   ``ceph-osd`` is running, the door is unlocked. When you stop the OSD
+   with cephadm, you lock the door on the way out. The store tools are
+   the plumber: they can work inside the house, they do not carry your
+   keys. Unlock the door without moving back in, then run the tool.
+
+The daemon must be down, and the dm-crypt mapping must be open.
+
+On the OSD host, stop the OSD:
+
+.. prompt:: bash #
+
+  cephadm unit --name osd.<id> stop
+
+If ``cephadm`` is not installed on the host, stop the systemd unit
+directly:
+
+.. prompt:: bash #
+
+  systemctl stop ceph-<fsid>@osd.<id>
+
+Find the OSD UUID (also called the OSD fsid) from the cluster:
+
+.. prompt:: bash #
+
+  ceph osd metadata osd.<id> | grep osd_fsid
+
+Or inspect LVM tags on the OSD host with ``ceph-volume lvm list``.
+If ``ceph-volume`` is installed on the host, run it directly. When
+cephadm is installed:
+
+.. prompt:: bash #
+
+  cephadm ceph-volume -- lvm list
+
+Otherwise use a one-shot privileged container. ``IMAGE`` is the same
+Ceph image the OSDs use (``podman`` and ``docker`` are equivalent):
+
+.. prompt:: bash #
+
+  podman run --rm --privileged --net=host --pid=host --ipc=host \
+    -v /dev:/dev -v /run/udev:/run/udev \
+    -v /run/lvm:/run/lvm -v /run/lock/lvm:/run/lock/lvm \
+    -v /etc/ceph:/etc/ceph:z -v /var/lib/ceph:/var/lib/ceph:z \
+    --entrypoint ceph-volume IMAGE lvm list
+
+Reopen the mapping without starting ``ceph-osd``. With cephadm:
+
+.. prompt:: bash #
+
+  cephadm ceph-volume -- lvm activate --no-systemd <id> <osd-uuid>
+
+Or the same one-shot container:
+
+.. prompt:: bash #
+
+  podman run --rm --privileged --net=host --pid=host --ipc=host \
+    -v /dev:/dev -v /run/udev:/run/udev \
+    -v /run/lvm:/run/lvm -v /run/lock/lvm:/run/lock/lvm \
+    -v /etc/ceph:/etc/ceph:z -v /var/lib/ceph:/var/lib/ceph:z \
+    --entrypoint ceph-volume IMAGE lvm activate --no-systemd <id> <osd-uuid>
+
+``lvm activate`` talks to the monitors to fetch the LUKS key, so the
+container needs the cluster config and a keyring (``/etc/ceph`` on a
+typical install). If those files live only under
+``/var/lib/ceph/<fsid>/``, bind-mount them to ``/etc/ceph`` inside the
+container.
+
+Run the store tool. With cephadm:
+
+.. prompt:: bash #
+
+  cephadm shell --name osd.<id> -- ceph-objectstore-tool --data-path /var/lib/ceph/osd/ceph-<id> --op list
+
+Or a one-shot container. Bind-mount the OSD data dir and ``/dev`` so
+the ``block`` symlink can reach the mapper:
+
+.. prompt:: bash #
+
+  podman run --rm --privileged --pid=host --ipc=host \
+    -v /dev:/dev \
+    -v /var/lib/ceph/<fsid>/osd.<id>:/var/lib/ceph/osd/ceph-<id> \
+    --entrypoint ceph-objectstore-tool IMAGE \
+    --data-path /var/lib/ceph/osd/ceph-<id> --op list
+
+``ceph-bluestore-tool`` has the same requirement. Pass
+``--path /var/lib/ceph/osd/ceph-<id>`` only after the mapping is open.
+
+When finished, start the OSD again. Activation is part of unit start:
+
+.. prompt:: bash #
+
+  cephadm unit --name osd.<id> start
+
+Without cephadm:
+
+.. prompt:: bash #
+
+  systemctl start ceph-<fsid>@osd.<id>
+
+
 .. _cephadm-restore-quorum:
 
 Restoring the Monitor Quorum
@@ -446,6 +624,123 @@ called ``mgr.hostname.smfvfd``.
    .. prompt:: bash #
 
       cephadm --image <container-image> deploy --fsid <fsid> --name mgr.hostname.smfvfd --config-json config-json.json
+
+
+.. _cephadm-manually-deploy-osd:
+
+Manually deploying an OSD daemon
+================================
+
+Create OSDs with ``ceph orch daemon add osd`` or with an OSD service
+specification whenever the orchestrator is available. See
+:ref:`cephadm-deploy-osds` and :ref:`drivegroups`. Use the procedure in this
+section only when the orchestrator cannot create the OSDs: for example, when no
+Manager is running, when the cephadm module is disabled, when a bug keeps the
+orchestrator from deploying OSDs, or when you are recovering the OSDs of a host
+by hand.
+
+If the orchestrator is running but no OSD service specification can express
+the device layout that you need, run only steps 1 and 2 below. Then run
+``ceph cephadm osd activate <host>``, which deploys a container for each new
+OSD on that host. See :ref:`cephadm-osd-activate`. Before step 2, set any OSD
+service specification that could claim the same devices to unmanaged, so that
+the orchestrator does not create OSDs on them first. See
+:ref:`cephadm-osd-declarative`.
+
+After ``ceph cephadm osd activate`` has deployed the OSDs, set any OSD service
+specification that you set to unmanaged back to managed with
+``ceph orch set-managed <service-name>``, and delete ``bootstrap-osd.keyring``
+from the hosts where you created or copied it, as in step 7.
+
+Run the ``ceph`` commands on a host that has the admin keyring. Run the
+``cephadm`` commands on the OSD host, which must have ``cephadm`` and a
+container engine installed. The examples create OSDs on ``/dev/sdb`` and
+``/dev/sdc`` with their DB volumes on ``/dev/nvme0n1``.
+
+#. Retrieve the cluster's FSID, a minimal configuration file, the
+   ``client.bootstrap-osd`` keyring, and the container image for OSDs. Copy
+   ``ceph.conf`` and ``bootstrap-osd.keyring`` to the OSD host:
+
+   .. prompt:: bash #
+
+      ceph fsid
+      ceph config generate-minimal-conf > ceph.conf
+      ceph auth get client.bootstrap-osd > bootstrap-osd.keyring
+      ceph config get osd container_image
+
+#. Create the OSDs with ``ceph-volume``. Skip this step if the OSDs already
+   exist on the devices, for example after the host's operating system was
+   reinstalled.
+
+   Use ``cephadm ceph-volume`` rather than ``cephadm shell``. It runs
+   ``ceph-volume`` in a privileged container that has the host's ``/dev``,
+   ``/run/udev``, ``/run/lvm``, and ``/sys`` mounted, and it mounts the file
+   passed with ``--keyring`` where ``ceph-volume`` looks for the
+   ``client.bootstrap-osd`` key. Pass ``--no-systemd`` to ``ceph-volume``,
+   because ``cephadm`` creates the systemd units in a later step:
+
+   .. prompt:: bash #
+
+      cephadm --image <container-image> ceph-volume --fsid <fsid> \
+        --config ceph.conf --keyring bootstrap-osd.keyring -- \
+        lvm batch --no-auto /dev/sdb /dev/sdc --db-devices /dev/nvme0n1 \
+        --yes --no-systemd
+
+   Adjust the ``lvm batch`` arguments to the layout that you need. See
+   :ref:`ceph-volume-lvm-batch`.
+
+#. List the OSDs on the host, and note the ``osd id`` and the ``osd fsid`` of
+   each OSD that you are deploying:
+
+   .. prompt:: bash #
+
+      cephadm ceph-volume --fsid <fsid> -- lvm list
+
+   Repeat the next two steps for each of these OSDs.
+
+#. Retrieve the OSD's keyring and copy it to the OSD host. ``ceph-volume``
+   created this keyring when it registered the OSD with the cluster:
+
+   .. prompt:: bash #
+
+      ceph auth get osd.<id> > osd.<id>.keyring
+
+#. Deploy the OSD daemon:
+
+   .. prompt:: bash #
+
+      cephadm --image <container-image> deploy --fsid <fsid> --name osd.<id> \
+        --osd-fsid <osd-fsid> --config ceph.conf --keyring osd.<id>.keyring
+
+   ``cephadm`` writes the configuration file and the keyring to
+   ``/var/lib/ceph/<fsid>/osd.<id>/``, creates a systemd unit that activates
+   the OSD with ``ceph-volume`` before each start, and starts the OSD. It also
+   logs a warning that the ``deploy`` command is deprecated. The warning does
+   not affect the deployment.
+
+   To pass the configuration and the keyring in one JSON file instead, use
+   ``--config-json`` with the keys ``config`` and ``keyring``, as in
+   :ref:`cephadm-manually-deploy-mgr`.
+
+#. Confirm that the new OSDs are ``up``:
+
+   .. prompt:: bash #
+
+      ceph osd tree
+
+   On the OSD host, confirm that ``cephadm`` lists the new OSD daemons:
+
+   .. prompt:: bash #
+
+      cephadm ls
+
+#. Delete ``bootstrap-osd.keyring`` and each ``osd.<id>.keyring`` from the
+   hosts where you created or copied them.
+
+When the orchestrator is available again, it finds the new OSDs on its next
+refresh of the host. No OSD service specification created these OSDs, so they
+do not belong to a managed OSD service. To attach them to one, see
+``ceph orch osd set-spec-affinity`` in :ref:`cephadm-deploy-osds`.
 
 
 Capturing Core Dumps

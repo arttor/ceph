@@ -51,6 +51,7 @@ public:
   ll_read_ierrorator::future<ECSubReadReply> handle_rep_read_op(Ref<MOSDECSubOpRead>);
   ll_read_ierrorator::future<> handle_rep_read_reply(ECSubReadReply& mop);
   ll_read_ierrorator::future<> handle_rep_read_reply(Ref<MOSDECSubOpReadReply>);
+  ll_read_ierrorator::future<> local_sub_read(ECSubRead op);
 
   PGBackend::get_attr_ierrorator::future<ceph::bufferlist> getxattr(
     const hobject_t& soid,
@@ -69,6 +70,7 @@ private:
   submit_transaction(const std::set<pg_shard_t> &pg_shards,
        crimson::osd::ObjectContextRef&& obc,
        crimson::osd::ObjectContextRef&& new_clone,
+       crimson::osd::ObjectContextRef&& rollback_to,
        ceph::os::Transaction&& txn,
        osd_op_params_t&& req,
        epoch_t min_epoch, epoch_t max_epoch,
@@ -95,8 +97,6 @@ private:
     pg_shard_t from,
     ECSubRead &op,
     const ZTracer::Trace &trace) override;
-
-  bool is_single_chunk(const hobject_t& obj, const ECSubRead& op);
 
   ll_read_errorator::future<ceph::bufferlist> maybe_chunked_read(
     const hobject_t& obj,

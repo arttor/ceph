@@ -6,8 +6,10 @@
 #include <fmt/chrono.h>
 #include <seastar/core/metrics.hh>
 
+#include "crimson/common/coroutine.h"
 #include "crimson/os/seastore/logging.h"
 
+#include "common/ceph_time_fmt.h"
 #include "crimson/os/seastore/async_cleaner.h"
 #include "crimson/os/seastore/backref_manager.h"
 #include "crimson/os/seastore/lba_manager.h"
@@ -1156,9 +1158,9 @@ void SegmentCleaner::maybe_adjust_thresholds()
 
   // Architectural floor: named writers (journal + hot/cold gens + metadata).
   auto hot = crimson::common::get_conf<uint64_t>(
-      "seastore_hot_tier_generations");
+      "seastore_cache_device_generations");
   auto cold = crimson::common::get_conf<uint64_t>(
-      "seastore_cold_tier_generations");
+      "seastore_data_device_generations");
   std::size_t named_writers = hot + cold + 2;
   std::size_t seg_size = segments.get_segment_size();
   std::size_t total_bytes = segments.get_total_bytes();
@@ -1568,94 +1570,97 @@ SegmentCleaner::mount_ret SegmentCleaner::mount()
   register_metrics();
 
   INFO("{} segments", segments.get_num_segments());
-  return crimson::do_for_each(
-    segments.begin(),
-    segments.end(),
-    [this, FNAME](auto& it)
-  {
-    auto segment_id = it.first;
-    return sm_group->read_segment_header(
-      segment_id
-    ).safe_then([segment_id, this, FNAME](auto header) {
-      DEBUG("segment_id={} -- {}", segment_id, header);
-      auto s_type = header.get_type();
-      if (s_type == segment_type_t::NULL_SEG) {
-        ERROR("got null segment, segment_id={} -- {}", segment_id, header);
-        ceph_abort();
-      }
-      return sm_group->read_segment_tail(
-        segment_id
-      ).safe_then([this, FNAME, segment_id, header](auto tail)
-        -> scan_extents_ertr::future<> {
-	bool tail_valid = (tail.segment_nonce == header.segment_nonce);
-        if (!tail_valid && header.type == segment_type_t::JOURNAL) {
-          return scan_no_tail_segment(header, segment_id);
-        }
-        ceph_assert(header.get_type() == tail.get_type() || !tail_valid);
-
-	sea_time_point header_time = mod_to_timepoint(header.modify_time);
-	if (tail_valid) {
-	  sea_time_point tail_time = mod_to_timepoint(tail.modify_time);
-	  std::size_t num_extents = tail.num_extents;
-	  DEBUG("updating modify time for segment {}, "
-		"mod time {}-{}, num_extents {}",
-		segment_id, header_time, tail_time, num_extents);
-	  if (num_extents == 0) {
-	    ceph_assert(tail_time == NULL_TIME);
-	  } else {
-	    ceph_assert(header_time != NULL_TIME);
-	    ceph_assert(tail_time != NULL_TIME);
-	    sea_time_point avg_time = get_average_time(
-	      header_time, 1, tail_time, 1);
-	    segments.update_modify_time(segment_id, avg_time, num_extents);
-	  }
-	} else {
-	  DEBUG("updating modify time for segment {}, mod time {}, without tail",
-		segment_id, header_time);
-	  segments.init_modify_time(segment_id, header_time);
-	}
-
-        init_mark_segment_closed(
-          segment_id,
-          header.segment_seq,
-          header.type,
-          header.category,
-          header.generation);
-        return seastar::now();
-      }).handle_error(
-        crimson::ct_error::enodata::handle(
-          [this, header, segment_id, FNAME](auto) {
-	  if (header.type == segment_type_t::JOURNAL) {
-	    return scan_no_tail_segment(header, segment_id);
-	  } else {
-	    sea_time_point modify_time = mod_to_timepoint(header.modify_time);
-	    DEBUG("updating modify time for segment {}, mod time {}",
-	      segment_id, modify_time);
-	    segments.init_modify_time(segment_id, modify_time);
-	    init_mark_segment_closed(
-	      segment_id,
-	      header.segment_seq,
-	      header.type,
-	      header.category,
-	      header.generation);
-	    return scan_extents_ertr::now();
-	  }
-        }),
-        crimson::ct_error::pass_further_all{}
-      );
-    }).handle_error(
+  for (auto &[segment_id, _] : segments) {
+    auto header = co_await sm_group->read_segment_header(segment_id
+    ).handle_error(
       crimson::ct_error::enoent::handle([](auto) {
-        return mount_ertr::now();
+        return mount_ertr::make_ready_future<
+          segment_header_t>(NULL_SEGMENT_HEADER);
       }),
-      crimson::ct_error::enodata::handle([](auto) {
-        return mount_ertr::now();
+      crimson::ct_error::enodata::handle([this, segment_id](auto) {
+        return sm_group->release_segment(segment_id
+        ).handle_error(
+          crimson::ct_error::invarg::handle([](auto) {
+            return mount_ertr::now();
+          }),
+          crimson::ct_error::input_output_error::pass_further{},
+          crimson::ct_error::assert_all("unexpected error")
+        ).safe_then([] {
+          return mount_ertr::make_ready_future<
+            segment_header_t>(NULL_SEGMENT_HEADER);
+        });
       }),
       crimson::ct_error::input_output_error::pass_further{},
       crimson::ct_error::assert_all("unexpected error")
     );
-  }).safe_then([this, FNAME] {
-    INFO("done, {}", segments);
-  });
+    if (header == NULL_SEGMENT_HEADER) {
+      continue;
+    }
+    DEBUG("segment_id={} -- {}", segment_id, header);
+    auto s_type = header.get_type();
+    if (s_type == segment_type_t::NULL_SEG) {
+      ERROR("got null segment, segment_id={} -- {}", segment_id, header);
+      ceph_abort();
+    }
+    auto tail = co_await sm_group->read_segment_tail(segment_id
+    ).handle_error(
+      crimson::ct_error::enodata::handle([](auto) {
+        return mount_ertr::make_ready_future<
+          segment_tail_t>(NULL_SEGMENT_TAIL);
+      }),
+      crimson::ct_error::enoent::handle([](auto) {
+        return mount_ertr::make_ready_future<
+          segment_tail_t>(NULL_SEGMENT_TAIL);
+      }),
+      crimson::ct_error::pass_further_all{}
+    );
+    bool tail_valid = (tail.segment_nonce == header.segment_nonce);
+    if (!tail_valid && header.type == segment_type_t::JOURNAL) {
+      co_await scan_no_tail_segment(header, segment_id
+      ).handle_error(
+        crimson::ct_error::enoent::handle([](auto) {
+          return mount_ertr::now();
+        }),
+        crimson::ct_error::enodata::handle([](auto) {
+          return mount_ertr::now();
+        }),
+        crimson::ct_error::input_output_error::pass_further{},
+        crimson::ct_error::assert_all("unexpected error")
+      );
+    } else {
+      ceph_assert(header.get_type() == tail.get_type() || !tail_valid);
+
+      sea_time_point header_time = mod_to_timepoint(header.modify_time);
+      if (tail_valid) {
+        sea_time_point tail_time = mod_to_timepoint(tail.modify_time);
+        std::size_t num_extents = tail.num_extents;
+        DEBUG("updating modify time for segment {}, "
+              "mod time {}-{}, num_extents {}",
+              segment_id, header_time, tail_time, num_extents);
+        if (num_extents == 0) {
+          ceph_assert(tail_time == NULL_TIME);
+        } else {
+          ceph_assert(header_time != NULL_TIME);
+          ceph_assert(tail_time != NULL_TIME);
+          sea_time_point avg_time = get_average_time(
+            header_time, 1, tail_time, 1);
+          segments.update_modify_time(segment_id, avg_time, num_extents);
+        }
+      } else {
+        DEBUG("updating modify time for segment {}, mod time {}, without tail",
+              segment_id, header_time);
+        segments.init_modify_time(segment_id, header_time);
+      }
+
+      init_mark_segment_closed(
+        segment_id,
+        header.segment_seq,
+        header.type,
+        header.category,
+        header.generation);
+    }
+  }
+  INFO("done, {}", segments);
 }
 
 SegmentCleaner::scan_extents_ret SegmentCleaner::scan_no_tail_segment(
@@ -2010,10 +2015,37 @@ void RBMCleaner::mark_space_free(
 	ceph_assert(stats.used_bytes >= len);
 	stats.used_bytes -= len;
 	rbm->mark_space_free(addr, len);
+	background_callback->maybe_wake_blocked_io();
       }
       return;
     }
   }
+}
+
+void RBMCleaner::account_conflict_pending_free(std::size_t bytes)
+{
+  conflict_pending_free_bytes += bytes;
+}
+
+void RBMCleaner::deaccount_conflict_pending_free(std::size_t bytes)
+{
+  ceph_assert(conflict_pending_free_bytes >= bytes);
+  conflict_pending_free_bytes -= bytes;
+  conflict_drained.broadcast();
+  // Draining frees are a release source for try_reserve_projected_usage.
+  background_callback->maybe_wake_blocked_io();
+}
+
+seastar::future<> RBMCleaner::wait_for_conflict_drain()
+{
+  auto data_capacity = get_total_bytes() - get_journal_bytes();
+  if (data_capacity == 0) {
+    return seastar::now();
+  }
+  auto threshold = data_capacity / 20; // 5% of data capacity
+  return conflict_drained.wait([this, threshold] {
+    return conflict_pending_free_bytes <= threshold;
+  });
 }
 
 void RBMCleaner::commit_space_used(paddr_t addr, extent_len_t len) 
@@ -2033,25 +2065,25 @@ bool RBMCleaner::try_reserve_projected_usage(std::size_t projected_usage)
 {
   assert(background_callback->is_ready());
 
-  // Capacity check. Without this, concurrent transactions over-commit the
-  // RBM device: each reserves but the cleaner has no clean_space() yet, so
-  // a write that physically can't be served reaches the allocator and
-  // surfaces as `unexpected enospc` asserts in the data path (object_data
-  // _handler.cc et al.). Return false so the EPM BackgroundProcess blocks
-  // the IO until committed transactions release space.
-  //
-  // Headroom carves out room for metadata writes (LBA btree, backref) and
-  // for fragmentation slack the allocator can't pack into. 5% is a starting
-  // point; until RBMCleaner::clean_space() exists we cannot reclaim from
-  // fragmented free space, so headroom doubles as a fragmentation guard.
+  // Allocator view, not stats.used_bytes (which drifts on unmetered paths).
+  // 1% headroom covers the in-flight surge before alloc_paddr commits; the
+  // allocator already accounts for metadata extents.
   assert(get_total_bytes() > get_journal_bytes());
   auto data_capacity = get_total_bytes() - get_journal_bytes();
-  auto headroom = data_capacity / 20;
-  auto committed_and_projected = stats.used_bytes
+  auto headroom = data_capacity / 100;
+  auto committed_and_projected = get_allocator_used_bytes()
                                + stats.projected_used_bytes
                                + projected_usage;
   if (committed_and_projected + headroom > data_capacity) {
-    return false;
+    // Block only while something can release space: RBM has no cleaner, so
+    // with no in-flight usage a blocked IO would never wake. Otherwise admit
+    // and let the allocator fail a genuinely full device with ENOSPC.
+    // Zero-usage reservations cannot overcommit (deletes are metadata-only).
+    bool has_release_source = stats.projected_used_bytes > 0 ||
+                              conflict_pending_free_bytes > 0;
+    if (projected_usage != 0 && has_release_source) {
+      return false;
+    }
   }
   stats.projected_used_bytes += projected_usage;
   return true;
@@ -2207,10 +2239,11 @@ void RBMCleaner::register_metrics()
 		     sm::description("the size of the space"),
          {sm::label_instance("shard_store_index", std::to_string(store_index))}),
     sm::make_counter("available_bytes",
-		     [this] { return get_total_bytes() - get_journal_bytes() - stats.used_bytes; },
+		     [this] { return get_total_bytes() - get_journal_bytes() - get_used_bytes(); },
 		     sm::description("the size of the space is available"),
          {sm::label_instance("shard_store_index", std::to_string(store_index))}),
-    sm::make_counter("used_bytes", stats.used_bytes,
+    sm::make_counter("used_bytes",
+		     [this] { return get_used_bytes(); },
 		     sm::description("the size of the space occupied by live extents"),
          {sm::label_instance("shard_store_index", std::to_string(store_index))})
   });

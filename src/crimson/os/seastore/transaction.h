@@ -102,7 +102,11 @@ struct btree_cursor_stats_t {
 
 struct rbm_pending_ool_t {
   bool is_conflicted = false;
+  // Extents of the in-flight write, all on the issuing writer's tier.
   std::vector<CachedExtentRef> pending_extents;
+  // On conflict, the pre-allocated extents among pending_extents; freed by
+  // the writer once the write completes.
+  std::vector<CachedExtentRef> deferred_frees;
 };
 
 /**
@@ -590,6 +594,7 @@ public:
     read_hit_hot = 0;
     read_hit_cold = 0;
     root.reset();
+    omap_roots.clear();
     offset = 0;
     delayed_temp_offset = 0;
     clear_read_set();
@@ -604,6 +609,7 @@ public:
     ool_block_list.clear();
     inplace_ool_block_list.clear();
     pre_alloc_list.clear();
+    pending_ool = nullptr;
     pre_inplace_rewrite_list.clear();
     retired_set.clear();
     existing_block_list.clear();
@@ -725,8 +731,14 @@ public:
     return static_cast<T&>(*view);
   }
 
+  // Paired with clear_pending_ool() when the OOL write completes.
   void set_pending_ool(seastar::lw_shared_ptr<rbm_pending_ool_t> ptr) {
+    assert(!pending_ool);
     pending_ool = ptr;
+  }
+
+  void clear_pending_ool() {
+    pending_ool = nullptr;
   }
 
   seastar::lw_shared_ptr<rbm_pending_ool_t> get_pending_ool() {
@@ -786,6 +798,44 @@ public:
   }
   RootBlockRef peek_root() {
     return root;
+  }
+
+  /*
+   * omap_roots
+   *
+   * Roots of the omap and xattr trees that this transaction loaded or made,
+   * by laddr. The OSD sends one store op for each xattr, and each op looks
+   * up the same root again; this saves an LBA walk for each lookup after
+   * the first. Cleared when the transaction is reset, like root.
+   *
+   * get_omap_root_view() returns this transaction's view of the stored
+   * extent: the private copy after a change, or null if the root is no
+   * longer valid (retired by this transaction, or invalidated by another
+   * transaction's commit, which also invalidates the private copy). This
+   * path has no interrupt point, so it checks is_valid() itself; on null
+   * the caller walks the LBA tree. Never use the stored extent directly.
+   */
+  CachedExtentRef get_omap_root_view(laddr_t laddr) {
+    auto it = omap_roots.find(laddr);
+    if (it == omap_roots.end()) {
+      return CachedExtentRef();
+    }
+    auto view = it->second->maybe_get_transactional_view(*this);
+    if (!view || !view->is_valid()) {
+      // retired by this transaction or invalidated by another commit
+      omap_roots.erase(it);
+      return CachedExtentRef();
+    }
+    return CachedExtentRef(view);
+  }
+  void set_omap_root(laddr_t laddr, CachedExtentRef extent) {
+    omap_roots[laddr] = std::move(extent);
+  }
+  void drop_omap_root(laddr_t laddr) {
+    omap_roots.erase(laddr);
+  }
+  size_t get_num_omap_roots() const {
+    return omap_roots.size();
   }
 private:
   friend class Cache;
@@ -916,6 +966,9 @@ private:
   const bool weak;
 
   RootBlockRef root;        ///< ref to root if read or written by transaction
+
+  /// omap/xattr tree roots by laddr, see find_omap_root()
+  std::unordered_map<laddr_t, CachedExtentRef> omap_roots;
 
   device_off_t offset = 0; ///< relative offset of next block
   device_off_t delayed_temp_offset = 0;

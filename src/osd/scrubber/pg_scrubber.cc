@@ -14,6 +14,7 @@
 #include "debug.h"
 
 #include "common/ceph_time.h"
+#include "common/Cond.h"
 #include "common/debug.h"
 #include "common/errno.h"
 #include "messages/MOSDOp.h"
@@ -1107,6 +1108,10 @@ uint64_t PgScrubber::get_scrub_cost(uint64_t num_chunk_objects)
 
 bool PgScrubber::write_blocked_by_scrub(const hobject_t& soid)
 {
+  if (!is_queued_or_active()) {
+    return false;
+  }
+
   if (soid < m_start || soid >= m_end) {
     return false;
   }
@@ -2023,11 +2028,14 @@ void PgScrubber::scrub_finish()
       m_shallow_errors = 0;
       m_deep_errors = 0;
       dout(20) << __func__ << " All may be fixed" << dendl;
+    }
 
-    } else if (has_error) {
+    if (has_error) {
 
-      // a recovery will be initiated (below). Arrange for a deep-scrub
-      // after the recovery, to get the updated error counts.
+      // Copies were marked missing, and a recovery will be initiated (below).
+      // Arrange for a deep-scrub after the recovery, to get the updated error
+      // counts - even if the counts above balanced: the balance is a
+      // bookkeeping heuristic, and only a scrub can confirm the repair.
       m_after_repair_scrub_required = true;
       dout(20) << fmt::format(
 		      "{}: setting for deep-scrub-after-repair ({} errors. {} "

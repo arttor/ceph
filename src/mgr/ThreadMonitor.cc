@@ -13,6 +13,9 @@
 
 #include "ThreadMonitor.h"
 
+#include <fstream>
+#include <iomanip> // for std::setprecision()
+
 #define dout_context g_ceph_context
 #define dout_subsys ceph_subsys_mgr
 #undef dout_prefix

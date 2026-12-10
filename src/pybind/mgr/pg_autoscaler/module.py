@@ -320,8 +320,14 @@ class PgAutoscaler(MgrModule):
         if num < 1.0:
             return 22, "", "threshold cannot be set less than 1.0"
         self.set_module_option("threshold", num)
-        return 0, "threshold updated", ""
-
+        
+        self.log.warning(f"'ceph osd pool set threshold {num}' is deprecated, "
+                         f"use 'ceph config set mgr mgr/pg_autoscaler/threshold {num}' instead")
+        return 0, "threshold updated", (
+                  f"Deprecation warning: 'ceph osd pool set threshold {num}' is deprecated "
+                  "and will be removed in a future release. "
+                  f"Use 'ceph config set mgr mgr/pg_autoscaler/threshold {num}' instead."
+        ) 
     @PGAutoscalerCLICommand.Read("osd pool get threshold")
     def get_scaling_threshold(self) -> Tuple[int, str, str]:
         """
@@ -538,7 +544,7 @@ class PgAutoscaler(MgrModule):
                 self.log.info("{} final_pool_pg_target_per_replica {}".format(p['pool_name'], final_pool_pg_target_per_replica))
 
                 assert pg_total is not None
-                final_ratio = final_pool_pg_target / pg_total
+                final_ratio = final_pool_pg_target / pg_total if pg_total else 0.0
                 final_ratios.append(final_ratio)
                 pool_pg_targets.append(pool_pg_target)
                 final_pool_pg_targets.append(final_pool_pg_target_per_replica)
@@ -673,9 +679,11 @@ class PgAutoscaler(MgrModule):
             # third pass we calculate the final_pool_pg_target
             # for pools that have used_ratio > even_ratio
             # and we keep track of even pools to be used in third pass
+            if pg_left == 0:
+                return final_ratios, pool_pg_targets, final_pool_pg_targets, pools
             pool_count = root_map[root_id].pool_count
             assert pool_count is not None
-            assert pool_count != root_map[root_id].pool_used
+            assert pool_count > root_map[root_id].pool_used
             even_ratio = 1 / (pool_count - root_map[root_id].pool_used)
             non_even_groups = []
             assert pg_left is not None
@@ -694,6 +702,7 @@ class PgAutoscaler(MgrModule):
             # fourth pass all pools are even and are assigned the same final_pool_pg_target
             pool_count = root_map[root_id].pool_count
             assert pool_count is not None
+            assert pool_count > root_map[root_id].pool_used
             final_ratio = 1 / (pool_count - root_map[root_id].pool_used)
             for (pg_target, size, bias, bulk, autoscale), group in pool_group.items():
                 pg_target = int(final_ratio * root_map[root_id].pg_left)

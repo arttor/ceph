@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import socket
 import tempfile
 import time
 import uuid
@@ -81,6 +82,26 @@ class RgwDaemon:
     zone_name: str
 
 
+def append_rgw_realm_zone(command: List[str],
+                          daemon: Optional[RgwDaemon] = None,
+                          daemon_name: Optional[str] = None) -> List[str]:
+    """
+    Append --rgw-realm / --rgw-zone flags for the given daemon.
+
+    Prefer passing an already-resolved ``daemon``. Callers that only have a
+    daemon name can pass ``daemon_name``; the lookup stays inside this module
+    so ``_get_daemons`` remains private.
+    """
+    if daemon is None and daemon_name:
+        daemon = _get_daemons().get(daemon_name)
+    if daemon:
+        if daemon.realm_name:
+            command.extend(['--rgw-realm', daemon.realm_name])
+        if daemon.zone_name:
+            command.extend(['--rgw-zone', daemon.zone_name])
+    return command
+
+
 _RGW_CEPHADM_CA_BUNDLE_DIR = os.path.join(tempfile.gettempdir(), 'ceph-dashboard-ca')
 _RGW_CEPHADM_CA_BUNDLE_PATH = os.path.join(_RGW_CEPHADM_CA_BUNDLE_DIR, 'rgw-cephadm-root-ca.pem')
 
@@ -134,6 +155,16 @@ def _determine_rgw_addr(daemon_info: Dict[str, Any]) -> RgwDaemon:
         daemon.host = _parse_addr(daemon_info['addr'])
 
     return daemon
+
+
+def _is_reachable(daemon: RgwDaemon) -> bool:
+    try:
+        with socket.create_connection((daemon.host, daemon.port), timeout=2):
+            return True
+    except OSError as e:
+        logger.warning('RGW daemon %s at %s:%d is unreachable: %s',
+                       daemon.name, daemon.host, daemon.port, e)
+        return False
 
 
 def _parse_addr(value) -> str:
@@ -250,6 +281,7 @@ class RgwClient(RestClient):
     _config_instances = {}  # type: Dict[str, RgwClient]
     _rgw_settings_snapshot = None
     _daemons: Dict[str, RgwDaemon] = {}
+    _default_daemon: Optional[str] = None
     _ssl_ca_bundle_written: bool = False
     daemon: RgwDaemon
     got_keys_from_config: bool
@@ -316,30 +348,42 @@ class RgwClient(RestClient):
             rgw_service_manager = RgwServiceManager()
             rgw_service_manager.configure_rgw_credentials()
 
+        # Discard all cached instances if any rgw setting has changed
+        if RgwClient._rgw_settings_snapshot != RgwClient._rgw_settings():
+            RgwClient._rgw_settings_snapshot = RgwClient._rgw_settings()
+            RgwClient.drop_instance()
+
         daemon_keys = RgwClient._daemons.keys()
-        if not daemon_name:
+        # Keep the daemon picked last time while it is running and its client is cached.
+        if not daemon_name and RgwClient._default_daemon in daemon_keys \
+                and RgwClient._default_daemon in RgwClient._config_instances:
+            daemon_name = RgwClient._default_daemon
+        if daemon_name:
+            # An unknown name is left for the constructor to reject.
+            candidates = [daemon_name] if daemon_name in daemon_keys \
+                and daemon_name not in RgwClient._config_instances else []
+        else:
+            candidates = list(daemon_keys)
             try:
-                if len(daemon_keys) > 1:
+                if len(candidates) > 1:
                     default_zonegroup = (
                         RgwMultisite()
                         .get_all_zonegroups_info()['default_zonegroup']
                     )
                     if default_zonegroup:
-                        daemon_name = next(
-                            (daemon.name
-                             for daemon in RgwClient._daemons.values()
-                             if daemon.zonegroup_id == default_zonegroup),
-                            None
-                        )
-                daemon_name = daemon_name or next(iter(daemon_keys))
+                        candidates.sort(key=lambda name: RgwClient._daemons[name].zonegroup_id
+                                        != default_zonegroup)
             except Exception as e:  # pylint: disable=broad-except
                 logger.exception('Failed to determine default RGW daemon: %s', str(e))
-                daemon_name = next(iter(daemon_keys))
-
-        # Discard all cached instances if any rgw setting has changed
-        if RgwClient._rgw_settings_snapshot != RgwClient._rgw_settings():
-            RgwClient._rgw_settings_snapshot = RgwClient._rgw_settings()
-            RgwClient.drop_instance()
+        if candidates:
+            reachable_daemon = next((name for name in candidates
+                                     if _is_reachable(RgwClient._daemons[name])), None)
+            if not reachable_daemon:
+                raise DashboardException(msg='No RGW daemon is reachable: {}'.format(
+                    ', '.join(candidates)), http_status_code=503, component='rgw')
+            if not daemon_name:
+                RgwClient._default_daemon = reachable_daemon
+            daemon_name = reachable_daemon
 
         if daemon_name not in RgwClient._config_instances:
             connection_info = RgwClient._get_daemon_connection_info(daemon_name)  # type: ignore
@@ -397,6 +441,7 @@ class RgwClient(RestClient):
         else:
             RgwClient._config_instances.clear()
             RgwClient._user_instances.clear()
+            RgwClient._default_daemon = None
 
     def _reset_login(self):
         if self.got_keys_from_config:
@@ -1038,6 +1083,9 @@ class RgwClient(RestClient):
         rgw_list_roles_command = ['role', 'list']
         if account_id:
             rgw_list_roles_command += ['--account-id', account_id]
+
+        append_rgw_realm_zone(rgw_list_roles_command, self.daemon)
+
         code, roles, err = mgr.send_rgwadmin_command(rgw_list_roles_command)
         if code != 0:
             logger.warning('Error listing roles with code %d: %s', code, err)
@@ -1106,6 +1154,9 @@ class RgwClient(RestClient):
 
     def get_lifecycle_progress(self):
         rgw_bucket_lc_progress_command = ['lc', 'list']
+        realm_name = getattr(self.daemon, 'realm_name', None)
+        if realm_name:
+            rgw_bucket_lc_progress_command += ['--rgw-realm', realm_name]
         code, lifecycle_progress, _err = mgr.send_rgwadmin_command(rgw_bucket_lc_progress_command)
         if code != 0:
             raise DashboardException(msg=f'Error getting lifecycle status: {_err}',
@@ -1825,8 +1876,18 @@ class RgwMultisiteAutomation:
 
 
 class RgwRateLimit:
-    def get_global_rateLimit(self):
+    @staticmethod
+    def _realm_name_for_daemon(daemon_name: Optional[str]) -> Optional[str]:
+        """Resolve daemon_name to its realm name, or None for the default realm."""
+        return RgwMultisite().get_realm_from_daemon(daemon_name) if daemon_name else None
+
+    def get_global_rateLimit(self, daemon_name: Optional[str] = None,
+                             realm_name: Optional[str] = None):
+        if daemon_name and realm_name is None:
+            realm_name = self._realm_name_for_daemon(daemon_name)
         rate_limit_cmd = ['global', 'ratelimit', 'get']
+        if realm_name:
+            rate_limit_cmd += ['--rgw-realm', realm_name]
         try:
             exit_code, out, err = mgr.send_rgwadmin_command(rate_limit_cmd)
             if exit_code > 0:
@@ -1836,8 +1897,13 @@ class RgwRateLimit:
         except SubprocessError as error:
             raise DashboardException(error, http_status_code=500, component='rgw')
 
-    def get_rateLimit(self, scope: str, name: str):
+    def get_rateLimit(self, scope: str, name: str, daemon_name: Optional[str] = None,
+                      realm_name: Optional[str] = None):
+        if daemon_name and realm_name is None:
+            realm_name = self._realm_name_for_daemon(daemon_name)
         rate_limit_cmd = ['ratelimit', 'get', '--ratelimit-scope', scope]
+        if realm_name:
+            rate_limit_cmd += ['--rgw-realm', realm_name]
         if scope == 'user':
             rate_limit_cmd.extend(['--uid', name])
         if scope == 'bucket':
@@ -1855,7 +1921,11 @@ class RgwRateLimit:
 
     def set_rateLimit(self, scope: str, enabled: bool, name: str,
                       max_read_ops: int, max_write_ops: int,
-                      max_read_bytes: int, max_write_bytes: int):
+                      max_read_bytes: int, max_write_bytes: int,
+                      daemon_name: Optional[str] = None,
+                      realm_name: Optional[str] = None):
+        if daemon_name and realm_name is None:
+            realm_name = self._realm_name_for_daemon(daemon_name)
         enabled = str(enabled)
         rgw_rate_limit_cmd = ['ratelimit', 'set', '--ratelimit-scope', scope,
                               '--max-read-ops', str(max_read_ops), '--max-write-ops',
@@ -1864,12 +1934,16 @@ class RgwRateLimit:
 
         rgw_rate_limit_enable_cmd = ['ratelimit', 'enable' if enabled == 'True' else 'disable',
                                      '--ratelimit-scope', scope]
+        if realm_name:
+            rgw_rate_limit_cmd += ['--rgw-realm', realm_name]
+            rgw_rate_limit_enable_cmd += ['--rgw-realm', realm_name]
+
         if scope == 'user':
             rgw_rate_limit_cmd.extend(['--uid', name])
             rgw_rate_limit_enable_cmd.extend(['--uid', name])
 
         if scope == 'bucket':
-            rgw_rate_limit_cmd.extend(['--bucket', name, ])
+            rgw_rate_limit_cmd.extend(['--bucket', name])
             rgw_rate_limit_enable_cmd.extend(['--bucket', name])
         try:
             if enabled == 'True':
@@ -1950,7 +2024,7 @@ class RgwMultisite:
                                          http_status_code=500, component='rgw')
         except SubprocessError as error:
             raise DashboardException(error, http_status_code=500, component='rgw')
-        self.update_period()
+        self.update_period(realm_name=realm_name)
 
         try:
             user_details = self.create_system_user(username, zone_name)
@@ -2106,9 +2180,11 @@ class RgwMultisite:
             raise DashboardException(error, http_status_code=500, component='rgw')
         return out
 
-    def list_zonegroups(self):
+    def list_zonegroups(self, realm_name: Optional[str] = None):
         rgw_zonegroup_list = {}
         rgw_zonegroup_list_cmd = ['zonegroup', 'list']
+        if realm_name:
+            rgw_zonegroup_list_cmd += ['--rgw-realm', realm_name]
         try:
             exit_code, out, _ = mgr.send_rgwadmin_command(rgw_zonegroup_list_cmd)
             if exit_code > 0:
@@ -2119,13 +2195,11 @@ class RgwMultisite:
             raise DashboardException(error, http_status_code=500, component='rgw')
         return rgw_zonegroup_list
 
-    def get_zonegroup(self, zonegroup_name: str):
+    def get_zonegroup(self, zonegroup_name: str, realm_name: Optional[str] = None):
         zonegroup_info = {}
-        if zonegroup_name != 'default':
-            rgw_zonegroup_info_cmd = ['zonegroup', 'get', '--rgw-zonegroup', zonegroup_name]
-        else:
-            rgw_zonegroup_info_cmd = ['zonegroup', 'get', '--rgw-zonegroup',
-                                      zonegroup_name, '--rgw-realm', 'default']
+        rgw_zonegroup_info_cmd = ['zonegroup', 'get', '--rgw-zonegroup', zonegroup_name]
+        if realm_name:
+            rgw_zonegroup_info_cmd += ['--rgw-realm', realm_name]
         try:
             exit_code, out, _ = mgr.send_rgwadmin_command(rgw_zonegroup_info_cmd)
             if exit_code > 0:
@@ -2157,9 +2231,13 @@ class RgwMultisite:
     def delete_zonegroup(self, zonegroup_name: str,
                          delete_pools: str, pools: List[str],
                          realm_name: Optional[str] = None):
+        if not realm_name:
+            realm_name = self.get_realm_from_zonegroup(zonegroup_name)
         if delete_pools == 'true':
-            zonegroup_info = self.get_zonegroup(zonegroup_name)
+            zonegroup_info = self.get_zonegroup(zonegroup_name, realm_name)
         rgw_delete_zonegroup_cmd = ['zonegroup', 'delete', '--rgw-zonegroup', zonegroup_name]
+        if realm_name:
+            rgw_delete_zonegroup_cmd += ['--rgw-realm', realm_name]
         try:
             exit_code, _, _ = mgr.send_rgwadmin_command(rgw_delete_zonegroup_cmd)
             if exit_code > 0:
@@ -2170,14 +2248,15 @@ class RgwMultisite:
         self.update_period(realm_name=realm_name)
         if delete_pools == 'true':
             for zone in zonegroup_info['zones']:
-                self.delete_zone(zone['name'], 'true', pools)
+                self.delete_zone(zone['name'], 'true', pools, realm_name=realm_name)
 
-    def modify_zonegroup(self, realm_name: str, zonegroup_name: str, default: str, master: str,
+    def modify_zonegroup(self, realm_name: Optional[str], zonegroup_name: str, default: str,
+                         master: str,
                          endpoints: str):
 
-        rgw_zonegroup_modify_cmd = ['zonegroup', 'modify',
-                                    '--rgw-realm', realm_name,
-                                    '--rgw-zonegroup', zonegroup_name]
+        rgw_zonegroup_modify_cmd = ['zonegroup', 'modify', '--rgw-zonegroup', zonegroup_name]
+        if realm_name:
+            rgw_zonegroup_modify_cmd += ['--rgw-realm', realm_name]
         if endpoints:
             rgw_zonegroup_modify_cmd.append('--endpoints')
             rgw_zonegroup_modify_cmd.append(endpoints)
@@ -2192,12 +2271,15 @@ class RgwMultisite:
                                          http_status_code=500, component='rgw')
         except SubprocessError as error:
             raise DashboardException(error, http_status_code=500, component='rgw')
-        self.update_period()
+        self.update_period(realm_name=realm_name)
 
-    def add_or_remove_zone(self, zonegroup_name: str, zone_name: str, action: str):
+    def add_or_remove_zone(self, zonegroup_name: str, zone_name: str, action: str,
+                           realm_name: Optional[str] = None):
         if action == 'add':
             rgw_zonegroup_add_zone_cmd = ['zonegroup', 'add', '--rgw-zonegroup',
                                           zonegroup_name, '--rgw-zone', zone_name]
+            if realm_name:
+                rgw_zonegroup_add_zone_cmd += ['--rgw-realm', realm_name]
             try:
                 exit_code, _, err = mgr.send_rgwadmin_command(rgw_zonegroup_add_zone_cmd)
                 if exit_code > 0:
@@ -2205,10 +2287,12 @@ class RgwMultisite:
                                              http_status_code=500, component='rgw')
             except SubprocessError as error:
                 raise DashboardException(error, http_status_code=500, component='rgw')
-            self.update_period()
+            self.update_period(realm_name=realm_name)
         if action == 'remove':
             rgw_zonegroup_rm_zone_cmd = ['zonegroup', 'remove',
                                          '--rgw-zonegroup', zonegroup_name, '--rgw-zone', zone_name]
+            if realm_name:
+                rgw_zonegroup_rm_zone_cmd += ['--rgw-realm', realm_name]
             try:
                 exit_code, _, err = mgr.send_rgwadmin_command(rgw_zonegroup_rm_zone_cmd)
                 if exit_code > 0:
@@ -2216,11 +2300,14 @@ class RgwMultisite:
                                              http_status_code=500, component='rgw')
             except SubprocessError as error:
                 raise DashboardException(error, http_status_code=500, component='rgw')
-            self.update_period()
+            self.update_period(realm_name=realm_name)
 
-    def get_placement_targets_by_zonegroup(self, zonegroup_name: str):
+    def get_placement_targets_by_zonegroup(self, zonegroup_name: str,
+                                           realm_name: Optional[str] = None):
         rgw_get_placement_cmd = ['zonegroup', 'placement',
                                  'list', '--rgw-zonegroup', zonegroup_name]
+        if realm_name:
+            rgw_get_placement_cmd += ['--rgw-realm', realm_name]
         try:
             exit_code, out, err = mgr.send_rgwadmin_command(rgw_get_placement_cmd)
             if exit_code > 0:
@@ -2230,9 +2317,13 @@ class RgwMultisite:
             raise DashboardException(error, http_status_code=500, component='rgw')
         return out
 
-    def get_placement_by_placement_id(self, placement_id: str):
+    def get_placement_by_placement_id(self, placement_id: str, zonegroup_name: str = ''):
         radosgw_get_placement_cmd = ['zonegroup', 'placement',
                                      'get', '--placement-id', placement_id]
+        # Without an explicit zonegroup radosgw-admin falls back to the default
+        # zonegroup, which is the wrong one for non-default zonegroups.
+        if zonegroup_name:
+            radosgw_get_placement_cmd += ['--rgw-zonegroup', zonegroup_name]
         try:
             exit_code, out, err = mgr.send_rgwadmin_command(radosgw_get_placement_cmd)
             if exit_code > 0:
@@ -2244,13 +2335,16 @@ class RgwMultisite:
         return out
 
     # If realm list is empty, restart RGW daemons. Otherwise, update the period.
-    def ensure_realm_and_sync_period(self):
+    def ensure_realm_and_sync_period(self, realm_name: Optional[str] = None,
+                                     zonegroup_name: Optional[str] = None):
         rgw_realm_list = self.list_realms()
         if len(rgw_realm_list['realms']) < 1:
             rgw_service_manager = RgwServiceManager()
             rgw_service_manager.restart_rgw_daemons()
         else:
-            self.update_period()
+            if not realm_name and zonegroup_name:
+                realm_name = self.get_realm_from_zonegroup(zonegroup_name)
+            self.update_period(realm_name=realm_name)
 
     def modify_retain_head(self, tier_config: dict) -> List[str]:
         tier_config_items = []
@@ -2260,7 +2354,8 @@ class RgwMultisite:
             tier_config_items.append(f'{key}={value}')
         return tier_config_items
 
-    def add_placement_targets(self, zonegroup_name: str, placement_targets: List[Dict]):
+    def add_placement_targets(self, zonegroup_name: str, placement_targets: List[Dict],
+                              realm_name: Optional[str] = None):
         rgw_add_placement_cmd = ['zonegroup', 'placement', 'add']
         STANDARD_STORAGE_CLASS = "STANDARD"
         CLOUD_S3_TIER_TYPES = ["cloud-s3", "cloud-s3-glacier"]
@@ -2308,7 +2403,8 @@ class RgwMultisite:
                 except SubprocessError as error:
                     raise DashboardException(error, http_status_code=500, component='rgw')
                 if tier_type in CLOUD_S3_TIER_TYPES:
-                    self.ensure_realm_and_sync_period()
+                    self.ensure_realm_and_sync_period(
+                        realm_name=realm_name, zonegroup_name=zonegroup_name)
 
             if storage_classes:
                 for sc in storage_classes:
@@ -2332,9 +2428,11 @@ class RgwMultisite:
                         except SubprocessError as error:
                             raise DashboardException(error, http_status_code=500, component='rgw')
                         if tier_type in CLOUD_S3_TIER_TYPES:
-                            self.ensure_realm_and_sync_period()
+                            self.ensure_realm_and_sync_period(
+                                realm_name=realm_name, zonegroup_name=zonegroup_name)
 
-    def modify_placement_targets(self, zonegroup_name: str, placement_targets: List[Dict]):
+    def modify_placement_targets(self, zonegroup_name: str, placement_targets: List[Dict],
+                                 realm_name: Optional[str] = None):
         rgw_add_placement_cmd = ['zonegroup', 'placement', 'modify']
         STANDARD_STORAGE_CLASS = "STANDARD"
         CLOUD_S3_TIER_TYPES = ["cloud-s3", "cloud-s3-glacier"]
@@ -2388,7 +2486,8 @@ class RgwMultisite:
                 except SubprocessError as error:
                     raise DashboardException(error, http_status_code=500, component='rgw')
                 if tier_type in CLOUD_S3_TIER_TYPES:
-                    self.ensure_realm_and_sync_period()
+                    self.ensure_realm_and_sync_period(
+                        realm_name=realm_name, zonegroup_name=zonegroup_name)
 
             if storage_classes:
                 for sc in storage_classes:
@@ -2412,10 +2511,73 @@ class RgwMultisite:
                         except SubprocessError as error:
                             raise DashboardException(error, http_status_code=500, component='rgw')
                         if tier_type in CLOUD_S3_TIER_TYPES:
-                            self.ensure_realm_and_sync_period()
+                            self.ensure_realm_and_sync_period(
+                                realm_name=realm_name, zonegroup_name=zonegroup_name)
+
+    def get_realm_from_zone(self, zone_name: Optional[str] = None) -> Optional[str]:
+        """
+        Extract realm_name for a given zone_name if available.
+        Returns None only when the zone does not belong to any realm; a failure to
+        query the realms is raised so that callers never skip a required period commit.
+        """
+        if not zone_name:
+            return None
+        try:
+            daemons = _get_daemons()
+            for daemon in daemons.values():
+                if getattr(daemon, 'zone_name', None) == zone_name:
+                    realm_name = getattr(daemon, 'realm_name', None)
+                    if realm_name:
+                        return realm_name
+        except (NoRgwDaemonsException, KeyError, AttributeError):
+            pass
+
+        realms_info = self.get_all_realms_info()
+        for realm in realms_info.get('realms', []):
+            r_name = realm.get('name') if isinstance(realm, dict) else None
+            if not r_name:
+                continue
+            period = self.get_realm_period(r_name)
+            for zg in period.get('period_map', {}).get('zonegroups', []):
+                for z in zg.get('zones', []):
+                    if z.get('name') == zone_name or z.get('id') == zone_name:
+                        return r_name
+        return None
+
+    def get_realm_from_zonegroup(self, zonegroup_name: Optional[str] = None) -> Optional[str]:
+        """
+        Extract realm_name for a given zonegroup_name if it belongs to a realm.
+        The zonegroup is looked up within each realm's own scope, as the same name can
+        exist in several realms. Returns None only for a zonegroup that belongs to no
+        realm. Lookup failures are raised, and so is an ambiguous name, so that callers
+        never act on (or commit the period of) the wrong realm.
+        """
+        if not zonegroup_name:
+            return None
+        matches = []
+        for realm_name in self.list_realms().get('realms', []):
+            realm_id = (self.get_realm(realm_name) or {}).get('id')
+            zonegroups = self.list_zonegroups(realm_name=realm_name).get('zonegroups', [])
+            if zonegroup_name not in zonegroups:
+                continue
+            zonegroup = self.get_zonegroup(zonegroup_name, realm_name) or {}
+            if realm_id and zonegroup.get('realm_id') == realm_id:
+                matches.append(realm_name)
+        if len(matches) > 1:
+            raise DashboardException(
+                msg='Zonegroup {} exists in several realms ({}); please specify the realm'.format(
+                    zonegroup_name, ', '.join(matches)),
+                http_status_code=400, component='rgw')
+        return matches[0] if matches else None
 
     def delete_placement_targets(self, placement_id: str, storage_class: str,
-                                 zone_name: str = ''):
+                                 zone_name: str = '', realm_name: str = '',
+                                 zonegroup_name: str = ''):
+        if not realm_name and zonegroup_name:
+            realm_name = self.get_realm_from_zonegroup(zonegroup_name) or ''
+        if not realm_name and zone_name:
+            realm_name = self.get_realm_from_zone(zone_name) or ''
+
         # Delete from zone first if zone_name is provided
         if zone_name:
             rgw_zone_delete_cmd = ['zone', 'placement', 'rm', '--rgw-zone', zone_name,
@@ -2435,10 +2597,15 @@ class RgwMultisite:
             except SubprocessError as error:
                 raise DashboardException(error, http_status_code=500, component='rgw')
 
-        # Delete from zonegroup
+        # Delete from zonegroup. Without an explicit zonegroup radosgw-admin falls
+        # back to the default zonegroup, which is the wrong one for non-default ones.
         rgw_zonegroup_delete_cmd = ['zonegroup', 'placement', 'rm',
                                     '--placement-id', placement_id,
                                     '--storage-class', storage_class]
+        if zonegroup_name:
+            rgw_zonegroup_delete_cmd += ['--rgw-zonegroup', zonegroup_name]
+        if realm_name:
+            rgw_zonegroup_delete_cmd += ['--rgw-realm', realm_name]
 
         try:
             exit_code, _, err = mgr.send_rgwadmin_command(rgw_zonegroup_delete_cmd)
@@ -2453,17 +2620,38 @@ class RgwMultisite:
         except SubprocessError as error:
             raise DashboardException(error, http_status_code=500, component='rgw')
 
-        self.ensure_realm_and_sync_period()
+        self.ensure_realm_and_sync_period(
+            realm_name=realm_name, zonegroup_name=zonegroup_name)
 
     # pylint: disable=W0102
-    def edit_zonegroup(self, realm_name: str, zonegroup_name: str, new_zonegroup_name: str,
+    def edit_zonegroup(self, realm_name: Optional[str], zonegroup_name: str,
+                       new_zonegroup_name: str,
                        default: str = '', master: str = '', endpoints: str = '',
                        add_zones: List[str] = [], remove_zones: List[str] = [],
                        placement_targets: List[Dict[str, str]] = []):
+        if not realm_name:
+            realm_name = self.get_realm_from_zonegroup(zonegroup_name)
+        # The form always submits default=true for an already-default zonegroup
+        # (disabled control, getRawValue), so only act on a real transition.
+        # Validate before changing anything: the default zone must belong to the default
+        # zonegroup, otherwise the period commit (and every later radosgw-admin call)
+        # fails with "zonegroup ... does not contain zone id".
+        default_zone_id = None
+        if (default and str_to_bool(default)
+                and not self.is_default_zonegroup(zonegroup_name, realm_name)):
+            default_zone_id = self.get_zone_id_for_default(
+                zonegroup_name, realm_name, exclude_zones=remove_zones)
+            if not default_zone_id:
+                raise DashboardException(
+                    msg='Zonegroup {} cannot be made the default zonegroup of this cluster '
+                        'because none of its zones exist on it'.format(zonegroup_name),
+                    http_status_code=400, component='rgw')
         rgw_zonegroup_edit_cmd = []
         if new_zonegroup_name != zonegroup_name:
             rgw_zonegroup_edit_cmd = ['zonegroup', 'rename', '--rgw-zonegroup', zonegroup_name,
                                       '--zonegroup-new-name', new_zonegroup_name]
+            if realm_name:
+                rgw_zonegroup_edit_cmd += ['--rgw-realm', realm_name]
             try:
                 exit_code, _, err = mgr.send_rgwadmin_command(rgw_zonegroup_edit_cmd, False)
                 if exit_code > 0:
@@ -2471,28 +2659,160 @@ class RgwMultisite:
                                              http_status_code=500, component='rgw')
             except SubprocessError as error:
                 raise DashboardException(error, http_status_code=500, component='rgw')
-            self.update_period()
-        self.modify_zonegroup(realm_name, new_zonegroup_name, default, master, endpoints)
+            self.update_period(realm_name=realm_name)
+        if default_zone_id:
+            # Set the default zone first, so the period commit done by modify_zonegroup
+            # runs with a default zone that is part of the new default zonegroup.
+            # Remember the previous default zone to restore it if the transition fails,
+            # otherwise the realm is left with a default zone outside its default zonegroup.
+            previous_zone_id = self._get_default_zone_id()
+            self.set_zone_as_default(default_zone_id, new_zonegroup_name)
+            try:
+                self.modify_zonegroup(realm_name, new_zonegroup_name, default, master, endpoints)
+            except (DashboardException, SubprocessError):
+                self._restore_default_zone(previous_zone_id, default_zone_id,
+                                           new_zonegroup_name)
+                raise
+        else:
+            self.modify_zonegroup(realm_name, new_zonegroup_name, default, master, endpoints)
         if add_zones:
             for zone_name in add_zones:
-                self.add_or_remove_zone(new_zonegroup_name, zone_name, 'add')
+                self.add_or_remove_zone(new_zonegroup_name, zone_name, 'add', realm_name)
         if remove_zones:
             for zone_name in remove_zones:
-                self.add_or_remove_zone(new_zonegroup_name, zone_name, 'remove')
-        existing_placement_targets = self.get_placement_targets_by_zonegroup(new_zonegroup_name)
+                self.add_or_remove_zone(new_zonegroup_name, zone_name, 'remove', realm_name)
+        existing_placement_targets = self.get_placement_targets_by_zonegroup(new_zonegroup_name,
+                                                                             realm_name)
         existing_placement_targets_ids = [pt['key'] for pt in existing_placement_targets]
         if placement_targets:
             for pt in placement_targets:
                 if pt['placement_id'] in existing_placement_targets_ids:
-                    self.modify_placement_targets(new_zonegroup_name, placement_targets)
+                    self.modify_placement_targets(new_zonegroup_name, placement_targets, realm_name)
                 else:
-                    self.add_placement_targets(new_zonegroup_name, placement_targets)
+                    self.add_placement_targets(new_zonegroup_name, placement_targets, realm_name)
+
+    def is_default_zonegroup(self, zonegroup_name: str,
+                             realm_name: Optional[str] = None) -> bool:
+        zonegroup_id = (self.get_zonegroup(zonegroup_name, realm_name) or {}).get('id')
+        zonegroup_list = self.list_zonegroups(realm_name=realm_name)
+        default_id = (zonegroup_list.get('default_info')
+                      if isinstance(zonegroup_list, dict) else None)
+        return bool(zonegroup_id) and zonegroup_id == default_id
+
+    def get_zone_id_for_default(self, zonegroup_name: str,
+                                realm_name: Optional[str] = None,
+                                exclude_zones: Optional[List[str]] = None) -> Optional[str]:
+        """
+        A default zone can only exist in the default zonegroup, so when a zonegroup
+        becomes the default one, one of its zones must become the default zone too.
+        Only zones stored on this cluster can be made default, so this returns the
+        master zone if it is local (the usual case on a primary cluster), otherwise
+        any other local zone of the zonegroup (e.g. on a secondary cluster).
+        Zones listed in exclude_zones (e.g. being removed in the same edit) are ignored.
+        Returns None when the zonegroup has no remaining zone on this cluster.
+        """
+        zonegroup = self.get_zonegroup(zonegroup_name, realm_name) or {}
+        local_zones = self.list_zones()
+        local_zones = local_zones.get('zones', []) if isinstance(local_zones, dict) else []
+        zonegroup_local_zones = [zone for zone in zonegroup.get('zones', [])
+                                 if zone.get('name') in local_zones
+                                 and (not exclude_zones
+                                      or (zone.get('name') not in exclude_zones
+                                          and zone.get('id') not in exclude_zones))]
+        for zone in zonegroup_local_zones:
+            if zone.get('id') == zonegroup.get('master_zone'):
+                return zone['id']
+        return zonegroup_local_zones[0].get('id') if zonegroup_local_zones else None
+
+    def _get_default_zone_id(self) -> Optional[str]:
+        try:
+            zones = self.list_zones()
+        except (DashboardException, SubprocessError) as error:
+            logger.warning('Unable to determine the current default zone: %s', error)
+            return None
+        return zones.get('default_info') if isinstance(zones, dict) else None
+
+    def _restore_default_zone(self, previous_zone_id: Optional[str], new_zone_id: str,
+                              zonegroup_name: str):
+        if not previous_zone_id or previous_zone_id == new_zone_id:
+            return
+        try:
+            self.set_zone_as_default(previous_zone_id, zonegroup_name)
+        except (DashboardException, SubprocessError) as error:
+            logger.error('Unable to restore default zone %s after failing to make '
+                         'zonegroup %s the default: %s', previous_zone_id, zonegroup_name, error)
+
+    def set_zone_as_default(self, zone_id: str, zonegroup_name: str):
+        rgw_zone_default_cmd = ['zone', 'default', '--zone-id', zone_id]
+        try:
+            exit_code, _, err = mgr.send_rgwadmin_command(rgw_zone_default_cmd, False)
+            if exit_code > 0:
+                raise DashboardException(e=err, msg='Unable to set a zone of zonegroup {} as default'.format(zonegroup_name),  # noqa E501  #pylint: disable=line-too-long
+                                         http_status_code=500, component='rgw')
+        except SubprocessError as error:
+            raise DashboardException(error, http_status_code=500, component='rgw')
+
+    def _get_master_site_args(self, realm_name: Optional[str]) -> List[str]:
+        """
+        ``period update --commit`` runs as the local site that radosgw-admin picks
+        from the realm's default zone/zonegroup. After changing a default that site
+        can be a non-master zone (the commit is then pushed over REST to the master
+        and may be denied) or a zonegroup that does not contain the default zone
+        ("zonegroup ... does not contain zone id"). Pin the realm's master zone,
+        when it exists on this cluster, so the commit is always applied locally.
+        Resolves the master site from current local zonegroup configuration rather
+        than the previous period to reflect recent membership and role changes.
+        Returns no args when it cannot be resolved, keeping radosgw-admin's default.
+        """
+        if not realm_name:
+            return []
+        try:
+            realm = self.get_realm(realm_name)
+            realm_id = realm.get('id') if isinstance(realm, dict) else None
+            if not realm_id:
+                return []
+            local_zones = self.list_zones()
+            local_zones = local_zones.get('zones', []) if isinstance(local_zones, dict) else []
+            local_zonegroups = self.list_zonegroups(realm_name=realm_name)
+            local_zonegroups = (local_zonegroups.get('zonegroups', [])
+                                if isinstance(local_zonegroups, dict) else [])
+            candidate_zonegroups = []
+            for zg_name in local_zonegroups:
+                try:
+                    zonegroup = self.get_zonegroup(zg_name, realm_name)
+                    # 'zonegroup list' is not scoped to the realm, so only keep the
+                    # zonegroups that really belong to it; a master zone of another
+                    # realm would make the commit run as the wrong site.
+                    if isinstance(zonegroup, dict) and zonegroup.get('realm_id') == realm_id:
+                        candidate_zonegroups.append(zonegroup)
+                except (DashboardException, SubprocessError):
+                    continue
+
+            # Prioritize master zonegroups if marked
+            candidate_zonegroups.sort(
+                key=lambda zg: str_to_bool(zg.get('is_master', False)),
+                reverse=True
+            )
+
+            for zonegroup in candidate_zonegroups:
+                master_zone_id = zonegroup.get('master_zone')
+                if not master_zone_id:
+                    continue
+                for zone in zonegroup.get('zones', []):
+                    if (zone.get('id') == master_zone_id
+                            and zone.get('name') in local_zones):
+                        return ['--rgw-zone', zone['name'],
+                                '--rgw-zonegroup', zonegroup.get('name', '')]
+        except (DashboardException, SubprocessError) as error:
+            logger.warning('Unable to resolve master zone for realm %s: %s', realm_name, error)
+        return []
 
     def update_period(self, realm_name=None, realm_id=None):
         rgw_update_period_cmd = ['period', 'update', '--commit']
         if realm_name:
             rgw_update_period_cmd.append('--rgw-realm')
             rgw_update_period_cmd.append(realm_name)
+            rgw_update_period_cmd += self._get_master_site_args(realm_name)
         if realm_id:
             rgw_update_period_cmd.append('--realm-id')
             rgw_update_period_cmd.append(realm_id)
@@ -2506,12 +2826,14 @@ class RgwMultisite:
 
     def create_zone(self, zone_name, zonegroup_name, default, master, endpoints, access_key,
                     secret_key, tier_type: Optional[str] = None, sync_from: Optional[str] = None,
-                    sync_from_all: Optional[str] = None):
+                    sync_from_all: Optional[str] = None, realm_name: Optional[str] = None):
         rgw_zone_create_cmd = ['zone', 'create']
         cmd_create_zone_options = ['--rgw-zone', zone_name]
         if zonegroup_name != 'null':
             cmd_create_zone_options.append('--rgw-zonegroup')
             cmd_create_zone_options.append(zonegroup_name)
+        if realm_name:
+            cmd_create_zone_options.extend(['--rgw-realm', realm_name])
         if str_to_bool(default):
             cmd_create_zone_options.append('--default')
         if str_to_bool(master):
@@ -2525,13 +2847,13 @@ class RgwMultisite:
         if secret_key is not None:
             cmd_create_zone_options.append('--secret')
             cmd_create_zone_options.append(secret_key)
-        if tier_type is not None:
+        if tier_type:
             cmd_create_zone_options.append('--tier-type')
             cmd_create_zone_options.append(tier_type)
         if sync_from is not None:
             cmd_create_zone_options.append('--sync-from')
             cmd_create_zone_options.append(sync_from)
-        if sync_from_all is not None:
+        if sync_from_all not in (None, ''):
             cmd_create_zone_options.append('--sync-from-all')
             cmd_create_zone_options.append(str(sync_from_all).lower())
         rgw_zone_create_cmd += cmd_create_zone_options
@@ -2543,7 +2865,7 @@ class RgwMultisite:
         except SubprocessError as error:
             raise DashboardException(error, http_status_code=500, component='rgw')
 
-        self.update_period()
+        self.update_period(realm_name=realm_name)
         return out
 
     def parse_secrets(self, user, data):
@@ -2557,9 +2879,12 @@ class RgwMultisite:
     def modify_zone(self, zone_name: str, zonegroup_name: str, default: str, master: str,
                     endpoints: str, access_key: str, secret_key: str,
                     tier_type: Optional[str] = None, sync_from: Optional[str] = None,
-                    sync_from_all: Optional[str] = None):
+                    sync_from_rm: Optional[str] = None, sync_from_all: Optional[str] = None,
+                    realm_name: Optional[str] = None):
         rgw_zone_modify_cmd = ['zone', 'modify', '--rgw-zonegroup',
                                zonegroup_name, '--rgw-zone', zone_name]
+        if realm_name:
+            rgw_zone_modify_cmd += ['--rgw-realm', realm_name]
         if endpoints:
             rgw_zone_modify_cmd.append('--endpoints')
             rgw_zone_modify_cmd.append(endpoints)
@@ -2573,17 +2898,17 @@ class RgwMultisite:
         if secret_key is not None:
             rgw_zone_modify_cmd.append('--secret')
             rgw_zone_modify_cmd.append(secret_key)
+        # None means "no change"; an empty string resets to the default sync module.
         if tier_type is not None:
             rgw_zone_modify_cmd.append('--tier-type')
             rgw_zone_modify_cmd.append(tier_type)
-        if sync_from_all is not None:
+        if sync_from_all not in (None, ''):
             rgw_zone_modify_cmd.append('--sync-from-all')
             rgw_zone_modify_cmd.append(str(sync_from_all).lower())
+        if sync_from_rm:
+            rgw_zone_modify_cmd.extend(['--sync-from-rm', sync_from_rm])
         if sync_from is not None:
-            sync_from_all_enabled = (
-                sync_from_all is not None and str(sync_from_all).lower() == 'true')
-            sync_from_option = '--sync-from-rm' if sync_from_all_enabled else '--sync-from'
-            rgw_zone_modify_cmd.extend([sync_from_option, sync_from])
+            rgw_zone_modify_cmd.extend(['--sync-from', sync_from])
         try:
             exit_code, _, err = mgr.send_rgwadmin_command(rgw_zone_modify_cmd)
             if exit_code > 0:
@@ -2591,12 +2916,14 @@ class RgwMultisite:
                                          http_status_code=500, component='rgw')
         except SubprocessError as error:
             raise DashboardException(error, http_status_code=500, component='rgw')
-        self.update_period()
+        self.update_period(realm_name=realm_name)
 
     def add_placement_targets_storage_class_zone(self, zone_name: str, placement_target: str,
                                                  data_pool: str, index_pool: str,
                                                  data_extra_pool: str, storage_class: str,
-                                                 data_pool_class: str, compression: str):
+                                                 data_pool_class: str, compression: str,
+                                                 realm_name: Optional[str],
+                                                 zonegroup_name: str = ''):
         rgw_zone_add_placement_cmd = ['zone', 'placement', 'add', '--rgw-zone', zone_name,
                                       '--placement-id', placement_target,
                                       '--data-pool', data_pool,
@@ -2604,6 +2931,13 @@ class RgwMultisite:
                                       '--data-extra-pool', data_extra_pool,
                                       '--storage-class', storage_class,
                                       '--data-pool', data_pool_class]
+        # radosgw-admin validates the placement target against a zonegroup and
+        # falls back to the default one when none is given. Zonegroup names are
+        # scoped by realm, so pass the realm along as well.
+        if realm_name:
+            rgw_zone_add_placement_cmd += ['--rgw-realm', realm_name]
+        if zonegroup_name:
+            rgw_zone_add_placement_cmd += ['--rgw-zonegroup', zonegroup_name]
 
         if compression:
             rgw_zone_add_placement_cmd.extend(['--compression', compression])
@@ -2620,14 +2954,18 @@ class RgwMultisite:
                 )
         except SubprocessError as error:
             raise DashboardException(error, http_status_code=500, component='rgw')
-        self.update_period()
+        self.update_period(realm_name=realm_name)
 
     def add_storage_class_zone(self, zone_name: str, placement_target: str, storage_class: str,
-                               data_pool: str, compression: str):
+                               data_pool: str, compression: str, zonegroup_name: str = ''):
         rgw_zone_add_storage_class_cmd = ['zone', 'placement', 'add', '--rgw-zone', zone_name,
                                           '--placement-id', placement_target,
                                           '--storage-class', storage_class,
                                           '--data-pool', data_pool]
+        # radosgw-admin validates the storage class against a zonegroup and
+        # falls back to the default one when none is given.
+        if zonegroup_name:
+            rgw_zone_add_storage_class_cmd += ['--rgw-zonegroup', zonegroup_name]
         if compression:
             rgw_zone_add_storage_class_cmd.extend(['--compression', compression])
         try:
@@ -2639,11 +2977,13 @@ class RgwMultisite:
             raise DashboardException(error, http_status_code=500, component='rgw')
 
     def edit_storage_class_zone(self, zone_name: str, placement_target: str, storage_class: str,
-                                data_pool: str, compression: str):
+                                data_pool: str, compression: str, zonegroup_name: str = ''):
         edit_placement_target_cmd = ['zone', 'placement', 'modify', '--rgw-zone', zone_name,
                                      '--placement-id', placement_target,
                                      '--storage-class', storage_class,
                                      '--data-pool', data_pool]
+        if zonegroup_name:
+            edit_placement_target_cmd += ['--rgw-zonegroup', zonegroup_name]
         if compression:
             edit_placement_target_cmd.extend(['--compression', compression])
         try:
@@ -2659,11 +2999,14 @@ class RgwMultisite:
                   master: str = '', endpoints: str = '', access_key: str = '', secret_key: str = '',
                   placement_target: str = '', data_pool: str = '', index_pool: str = '',
                   data_extra_pool: str = '', storage_class: str = '', data_pool_class: str = '',
-                  compression: str = '', tier_type: str = '', sync_from: str = '',
-                  sync_from_all: str = ''):
+                  compression: str = '', tier_type: Optional[str] = None, sync_from: str = '',
+                  sync_from_rm: str = '', sync_from_all: str = '',
+                  realm_name: Optional[str] = None):
         if new_zone_name != zone_name:
             rgw_zone_rename_cmd = ['zone', 'rename', '--rgw-zone',
                                    zone_name, '--zone-new-name', new_zone_name]
+            if realm_name:
+                rgw_zone_rename_cmd += ['--rgw-realm', realm_name]
             try:
                 exit_code, _, err = mgr.send_rgwadmin_command(rgw_zone_rename_cmd, False)
                 if exit_code > 0:
@@ -2672,16 +3015,18 @@ class RgwMultisite:
                         http_status_code=500, component='rgw')
             except SubprocessError as error:
                 raise DashboardException(error, http_status_code=500, component='rgw')
-            self.update_period()
+            self.update_period(realm_name=realm_name)
         self.modify_zone(new_zone_name, zonegroup_name, default, master, endpoints, access_key,
-                         secret_key, tier_type, sync_from, sync_from_all)
+                         secret_key, tier_type, sync_from, sync_from_rm, sync_from_all,
+                         realm_name)
 
         if placement_target:
             self.add_placement_targets_storage_class_zone(
                 new_zone_name, placement_target,
                 data_pool, index_pool,
                 data_extra_pool, storage_class,
-                data_pool_class, compression)
+                data_pool_class, compression,
+                realm_name, zonegroup_name)
 
     def list_zones(self):
         rgw_zone_list = {}
@@ -2732,6 +3077,9 @@ class RgwMultisite:
         rgw_remove_zone_from_zonegroup_cmd = ['zonegroup', 'remove', '--rgw-zonegroup',
                                               zonegroup_name, '--rgw-zone', zone_name]
         rgw_delete_zone_cmd = ['zone', 'delete', '--rgw-zone', zone_name]
+        if realm_name:
+            rgw_remove_zone_from_zonegroup_cmd += ['--rgw-realm', realm_name]
+            rgw_delete_zone_cmd += ['--rgw-realm', realm_name]
         if zonegroup_name:
             try:
                 exit_code, _, _ = mgr.send_rgwadmin_command(rgw_remove_zone_from_zonegroup_cmd)
@@ -2840,16 +3188,18 @@ class RgwMultisite:
             is_multisite_configured = False
         return is_multisite_configured
 
-    def get_multisite_sync_status(self, daemon_name: str):
+    def get_multisite_sync_status(self, daemon_name: Optional[str] = None):
         rgw_multisite_sync_status_cmd = ['sync', 'status']
-        daemons = _get_daemons()
-        try:
-            realm_name = daemons[daemon_name].realm_name
-        except (KeyError, AttributeError):
-            raise DashboardException('Unable to get realm name from daemon',
-                                     http_status_code=500, component='rgw')
-        if realm_name:
-            rgw_multisite_sync_status_cmd.extend(['--rgw-realm', realm_name])
+        if daemon_name is not None:
+            if not daemon_name:
+                raise DashboardException('daemon_name must not be empty',
+                                         http_status_code=400, component='rgw')
+            daemon = _get_daemons().get(daemon_name)
+            if daemon is None:
+                raise DashboardException(f'RGW daemon {daemon_name!r} not found',
+                                         http_status_code=404, component='rgw')
+            if daemon.realm_name:
+                rgw_multisite_sync_status_cmd.extend(['--rgw-realm', daemon.realm_name])
         try:
             exit_code, out, _ = mgr.send_rgwadmin_command(rgw_multisite_sync_status_cmd, False)
             if exit_code > 0:
@@ -3199,26 +3549,29 @@ class RgwMultisite:
             realm_name = self.get_realm_from_daemon(daemon_name)
             self.update_period(realm_name=realm_name)
 
-    def create_dashboard_admin_sync_group(self, zonegroup_name: str = ''):
-
-        zonegroup_info = self.get_zonegroup(zonegroup_name)
+    def create_dashboard_admin_sync_group(self, zonegroup_name: str = '',
+                                          daemon_name: Optional[str] = None):
+        realm_name = self.get_realm_from_daemon(daemon_name)
+        zonegroup_info = self.get_zonegroup(zonegroup_name, realm_name=realm_name)
         zone_names = []
         for zones in zonegroup_info['zones']:
             zone_names.append(zones['name'])
 
         # create a sync policy group with status allowed
-        self.create_sync_policy_group(_SYNC_GROUP_ID, SyncStatus.allowed.value)
+        self.create_sync_policy_group(_SYNC_GROUP_ID, SyncStatus.allowed.value,
+                                      daemon_name=daemon_name)
         # create a sync flow with source and destination zones
         self.create_sync_flow(_SYNC_GROUP_ID, _SYNC_FLOW_ID,
                               SyncFlowTypes.symmetrical.value,
-                              zones={'added': zone_names, 'removed': []})
+                              zones={'added': zone_names, 'removed': []},
+                              daemon_name=daemon_name)
         # create a sync pipe with source and destination zones
         self.create_sync_pipe(_SYNC_GROUP_ID, _SYNC_PIPE_ID,
                               source_zones={'added': '*', 'removed': []},
                               destination_zones={'added': '*', 'removed': []}, source_bucket='*',
-                              destination_bucket='*')
+                              destination_bucket='*', daemon_name=daemon_name)
         # period update --commit
-        self.update_period()
+        self.update_period(realm_name=realm_name)
 
     @staticmethod
     def _is_not_found_sync_policy_error(error: DashboardException) -> bool:
@@ -3226,29 +3579,36 @@ class RgwMultisite:
         not_found_markers = ['not found', 'no such', 'does not exist']
         return any(marker in message for marker in not_found_markers)
 
-    def remove_dashboard_admin_sync_group(self, zonegroup_name: str = ''):
-        if not self.policy_group_exists(_SYNC_GROUP_ID, zonegroup_name):
+    def remove_dashboard_admin_sync_group(self, zonegroup_name: str = '',
+                                          daemon_name: Optional[str] = None):
+        if not self.policy_group_exists(_SYNC_GROUP_ID, zonegroup_name,
+                                        daemon_name=daemon_name):
             return
 
         try:
-            self.remove_sync_pipe(_SYNC_GROUP_ID, _SYNC_PIPE_ID)
+            self.remove_sync_pipe(_SYNC_GROUP_ID, _SYNC_PIPE_ID,
+                                  daemon_name=daemon_name)
         except DashboardException as error:
             if not self._is_not_found_sync_policy_error(error):
                 raise
 
         try:
             self.remove_sync_flow(_SYNC_GROUP_ID, _SYNC_FLOW_ID,
-                                  SyncFlowTypes.symmetrical.value)
+                                  SyncFlowTypes.symmetrical.value,
+                                  daemon_name=daemon_name)
         except DashboardException as error:
             if not self._is_not_found_sync_policy_error(error):
                 raise
 
-        self.remove_sync_policy_group(_SYNC_GROUP_ID, update_period=True)
+        self.remove_sync_policy_group(_SYNC_GROUP_ID, update_period=True,
+                                      daemon_name=daemon_name)
 
-    def policy_group_exists(self, group_name: str, zonegroup_name: str):
+    def policy_group_exists(self, group_name: str, zonegroup_name: str,
+                            daemon_name: Optional[str] = None):
         try:
             _ = self.get_sync_policy_group(
-                group_id=group_name, zonegroup_name=zonegroup_name)
+                group_id=group_name, zonegroup_name=zonegroup_name,
+                daemon_name=daemon_name)
             return True
         except DashboardException:
             return False

@@ -4,6 +4,7 @@ import time
 import json
 from collections import defaultdict
 from datetime import datetime
+from io import StringIO
 from textwrap import dedent
 from gevent.event import Event
 from gevent.greenlet import Greenlet
@@ -68,7 +69,7 @@ class Nvmeof(Task):
         self.gateway_image = self.config.get('gw_image', 'default')
 
         rbd_config = self.config.get('rbd', {})
-        self.poolname = rbd_config.get('pool_name', 'mypool')
+        self.rbd_poolname = rbd_config.get('pool_name', 'mypool')
         self.image_name_prefix = rbd_config.get('image_name_prefix', 'myimage')
         self.rbd_size = rbd_config.get('rbd_size', 1024*8)
 
@@ -86,8 +87,9 @@ class Nvmeof(Task):
         self.srport = gateway_config.get('srport', '5500')
         self.create_mtls_secrets = gateway_config.get('create_mtls_secrets', False)
         self.auto_pool_create = gateway_config.get('auto_pool_create', False)
+        self.nvmeof_poolname = self.rbd_poolname
         if self.auto_pool_create:
-            self.poolname = ".nvmeof"
+            self.nvmeof_poolname = ".nvmeof"
 
     def deploy_nvmeof(self):
         """
@@ -119,18 +121,18 @@ class Nvmeof(Task):
                     gw_image
                 ])
 
-            poolname = self.poolname
+            poolname = self.rbd_poolname
+            nvmeof_poolname = self.nvmeof_poolname
 
-            if not self.auto_pool_create:
-                log.info(f'[nvmeof]: ceph osd pool create {poolname}')
-                _shell(self.ctx, self.cluster_name, self.remote, [
-                    'ceph', 'osd', 'pool', 'create', poolname
-                ])
+            log.info(f'[nvmeof]: ceph osd pool create {poolname}')
+            _shell(self.ctx, self.cluster_name, self.remote, [
+                'ceph', 'osd', 'pool', 'create', poolname
+            ])
 
-                log.info(f'[nvmeof]: rbd pool init {poolname}')
-                _shell(self.ctx, self.cluster_name, self.remote, [
-                    'rbd', 'pool', 'init', poolname
-                ])
+            log.info(f'[nvmeof]: rbd pool init {poolname}')
+            _shell(self.ctx, self.cluster_name, self.remote, [
+                'rbd', 'pool', 'init', poolname
+            ])
 
             if self.enable_groups:
                 group_to_nodes = defaultdict(list)
@@ -146,14 +148,14 @@ class Nvmeof(Task):
                             '--placement', ';'.join(gp_nodes)
                         ])
                     else:
-                        log.info(f'[nvmeof]: ceph orch apply nvmeof {poolname} {group_name}')
+                        log.info(f'[nvmeof]: ceph orch apply nvmeof {nvmeof_poolname} {group_name}')
                         _shell(self.ctx, self.cluster_name, self.remote, [
-                            'ceph', 'orch', 'apply', 'nvmeof', '--pool',poolname, '--group', group_name,
+                            'ceph', 'orch', 'apply', 'nvmeof', '--pool',nvmeof_poolname, '--group', group_name,
                             '--placement', ';'.join(gp_nodes)
                         ])
             else:
                 _shell(self.ctx, self.cluster_name, self.remote, [
-                        'ceph', 'orch', 'apply', 'nvmeof', poolname,
+                        'ceph', 'orch', 'apply', 'nvmeof', nvmeof_poolname,
                         '--placement', ';'.join(nodes)
                 ])
 
@@ -224,6 +226,7 @@ class Nvmeof(Task):
             NVMEOF_GATEWAY_IP_ADDRESSES={",".join(gateway_ips)}
             NVMEOF_GATEWAY_NAMES={",".join(gateway_names)}
             NVMEOF_DEFAULT_GATEWAY_IP_ADDRESS={ip_address}
+            NVMEOF_DEFAULT_GATEWAY_HOSTNAME={self.remote.shortname}
             NVMEOF_CLI_IMAGE="{self.cli_image}"
             NVMEOF_SUBSYSTEMS_PREFIX={self.nqn_prefix}
             NVMEOF_SUBSYSTEMS_COUNT={self.subsystems_count}
@@ -242,13 +245,16 @@ class Nvmeof(Task):
         log.info("[nvmeof]: executed set_gateway_cfg successfully!")
     
     def teardown(self):
+        log.info("[nvmeof] Disconnecting any nvmeof initiator connections")
+        for remote in self.ctx.cluster.remotes.keys():
+            remote.sh('sudo nvme disconnect-all', check_status=False)
         log.info("[nvmeof] Removing nvmeof service")
         _shell(self.ctx, self.cluster_name, self.remote, [
             'ceph', 'orch', 'host', 'ls'
         ])
         for i in range(self.groups_count):
             group_name = self.groups_prefix + str(i)
-            service_name = f"nvmeof.{self.poolname}.{group_name}"
+            service_name = f"nvmeof.{self.nvmeof_poolname}.{group_name}"
             _shell(self.ctx, self.cluster_name, self.remote, [
                 'ceph', 'orch', 'rm', service_name
             ])
@@ -452,7 +458,7 @@ class NvmeofThrasher(Thrasher, Greenlet):
 
     def kill_daemon(self, daemon):
         kill_methods = [
-            "ceph_daemon_stop", 
+            "ceph_daemon_stop",
             # "systemctl_stop",
             "daemon_remove",
         ]
@@ -460,9 +466,9 @@ class NvmeofThrasher(Thrasher, Greenlet):
         d_name = '%s.%s' % (daemon.type_, daemon.id_)
         self.log('kill {dname} by {method}'.format(
             dname=d_name, method=chosen_method))
-        if chosen_method == "ceph_daemon_stop": 
+        if chosen_method == "ceph_daemon_stop":
             daemon.remote.run(args=[
-                "ceph", "orch", "daemon", "stop", d_name
+                "ceph", "orch", "daemon", "stop", d_name, "--force"
             ])
         elif chosen_method == "systemctl_stop":
             # To bypass is_started logic of CephadmUnit
@@ -616,6 +622,53 @@ class ThrashTest(Nvmeof):
 
     def teardown(self):
         log.info('tearing down nvmeof thrasher...')
+
+
+def _daemons_started(ctx, cluster_name, service):
+    r = _shell(
+        ctx=ctx,
+        cluster_name=cluster_name,
+        remote=ctx.ceph[cluster_name].bootstrap_remote,
+        args=['ceph', 'orch', 'ps', '--service-name', service,
+              '--refresh', '--format', 'json'],
+        stdout=StringIO(),
+    )
+    return {d['daemon_name']: (d.get('started'), d.get('status_desc'))
+            for d in json.loads(r.stdout.getvalue())}
+
+
+# Keep in sync with redeploy_and_wait() in qa/workunits/nvmeof/nvmeof_helpers.sh
+def redeploy_and_wait(ctx, config):
+    """
+    Redeploy an NVMe-oF service and wait until every daemon has restarted
+    and is running. 
+
+      tasks:
+        - nvmeof.redeploy_and_wait:
+            service: nvmeof.mypool.mygroup0
+            timeout: 1800    # seconds, default 1800
+    """
+    cluster_name = config.get('cluster', 'ceph')
+    service = config['service']
+    timeout = config.get('timeout', 1800)
+
+    nvmeof_daemons_prev = _daemons_started(ctx, cluster_name, service)
+    _shell(ctx, cluster_name, ctx.ceph[cluster_name].bootstrap_remote,
+           ['ceph', 'orch', 'redeploy', service])
+
+    with contextutil.safe_while(sleep=10, tries=timeout // 10) as proceed:
+        while proceed():
+            nvmeof_daemons = _daemons_started(ctx, cluster_name, service)
+            redeployed_successful = []
+            for name, (started, status) in nvmeof_daemons.items():
+                if name not in nvmeof_daemons_prev:
+                    continue
+                started_prev, _ = nvmeof_daemons_prev[name]
+                if started != started_prev and status == 'running':
+                    redeployed_successful.append(name)
+            log.info(f'{service}: redeployed {redeployed_successful}')
+            if len(redeployed_successful) == len(nvmeof_daemons_prev):
+                break
 
 
 task = Nvmeof
